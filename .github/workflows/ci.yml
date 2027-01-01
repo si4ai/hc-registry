@@ -46,6 +46,7 @@ jobs:
       dist_name: hc-registry
       cli: hc-registry
       packages: hc_registry
+      src: src
       suite: ${{ inputs.suite || 'auto' }}
       os_scope: ${{ inputs.os_scope || 'selected' }}
 

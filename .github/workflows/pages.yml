@@ -27,9 +27,11 @@ jobs:
           python-version: "3.11"
       - name: Install registry tooling
         run: pip install -e .
+      - name: Validate registry before publishing
+        run: python3 tools/validate_registry.py --root . --format md
       - name: Build static catalog (index.json, index.html, llms.txt)
         run: python3 tools/build_catalog.py --root . --output site --format md
-      - uses: actions/configure-pages@983d7736d9b0ae72be0817649865aa7405460508 # v5.0.0
+      - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:
           path: site

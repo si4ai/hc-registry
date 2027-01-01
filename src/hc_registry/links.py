@@ -18,6 +18,7 @@ class LinkCheckItem:
     ok: bool
     status_code: int | None
     error: str | None = None
+    status: str = "available"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -26,6 +27,7 @@ class LinkCheckItem:
             "url": self.url,
             "ok": self.ok,
             "status_code": self.status_code,
+            "status": self.status,
             "error": self.error,
         }
 
@@ -74,12 +76,51 @@ def check_registry_links(
             bid = f"{data.get('org', '?')}/{data.get('name', '?')}@{data.get('version', '?')}"
             url = data.get("download_url", "")
             ok, status, err = head_fn(url, timeout)
-            results.append(LinkCheckItem(bundle_id=bid, manifest_path=rel, url=url, ok=ok, status_code=status, error=err))
+            results.append(
+                LinkCheckItem(
+                    bundle_id=bid,
+                    manifest_path=rel,
+                    url=url,
+                    ok=ok,
+                    status_code=status,
+                    error=err,
+                    status="available" if ok else "unavailable",
+                )
+            )
 
     broken = [r for r in results if not r.ok]
     return {
         "ok": len(broken) == 0,
         "checked": len(results),
         "broken_count": len(broken),
+        "unavailable_count": len(broken),
         "items": [r.to_dict() for r in results],
     }
+
+
+def link_status_document(report: dict[str, Any], checked_at: str | None = None) -> dict[str, Any]:
+    """Compact per-bundle availability map consumed by build_catalog (link-status.json)."""
+    from datetime import datetime, timezone
+
+    bundles = {item["bundle_id"]: item["status"] for item in report.get("items", [])}
+    return {
+        "schema_version": "1.0",
+        "checked_at": checked_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "bundles": bundles,
+    }
+
+
+def render_summary_markdown(report: dict[str, Any]) -> str:
+    """Markdown job summary for the weekly link-rot workflow."""
+    lines = [
+        "### Weekly Link-Rot Report",
+        "- Checked: " + str(report.get("checked", 0)),
+        "- Broken: " + str(report.get("broken_count", 0)),
+    ]
+    for item in report.get("items", []):
+        if not item.get("ok"):
+            detail = item.get("error") or item.get("status_code")
+            lines.append(
+                "- UNAVAILABLE: " + str(item.get("bundle_id")) + " -> " + str(item.get("url")) + " (" + str(detail) + ")"
+            )
+    return "\n".join(lines)

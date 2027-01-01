@@ -11,8 +11,6 @@
   "authorized_github_teams": [
     "si4ai/maintainers"
   ],
-  "key_ids": [
-    "si4ai-release-2027-01"
-  ],
+  "key_ids": [],
   "contact_url": "https://github.com/si4ai/hc-registry/issues"
 }

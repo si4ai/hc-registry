@@ -62,8 +62,8 @@ python3 tools/build_catalog.py --root . --output site --format md
 | `download_url`, `sha256`, `size_bytes` | HTTPS off-git archive URL, 64-char hex SHA-256, exact byte length |
 | `signature_ed25519`, `key_id` | Base64 64-byte Ed25519 signature over archive bytes + registered key ID |
 | `example_input`, `expected_output` | Runnable ONNX smoke-test input dict + `{"keys": [...], "types"?: {...}, "shapes"?: {...}}` |
-| `training_data`, `data_license` | `{"summary": str(>=10), "pii_free_attested": true, "rights_attested": true}` + license string |
-| `yanked`, `yanked_at`, `yanked_reason` | Optional yank-in-place fields (historical files must never be deleted) |
+| `training_data`, `data_license` | `{"summary": str(>=10), "pii_free_attested": true, "rights_attested": true}` + SPDX data license (`CC0-1.0`, `CC-BY-4.0`, `CC-BY-SA-4.0`, `ODC-By-1.0`, `ODbL-1.0`, `PDDL-1.0`, `CDLA-Permissive-1.0`, `CDLA-Permissive-2.0`, `Apache-2.0`, `MIT`, `BSD-3-Clause`) |
+| `yanked`, `yanked_at`, `yanked_reason` | Optional yank-in-place fields; the only fields a PR may change on an already-published version (historical files must never be deleted) |
 
 ### Fail-Closed Exit & Error Conditions
 
@@ -77,7 +77,11 @@ Every verifier (`validate_registry.py`, `smoke_test_bundle.py`, `check_links.py`
 - `RUNTIME_VERSION_TOO_OLD` / `RUNTIME_VERSION_TOO_NEW`
 - `DISALLOWED_BUNDLE_FILE` / `PATH_TRAVERSAL` / `DISALLOWED_SYMLINK` (archive allowlist: `.onnx`, `manifest.json`, `SIGNATURE`, `README.md`, `LICENSE` only; zero `.py`, `.pkl`, `.joblib`, `.so`, or `..`)
 - `MISSING_OUTPUT_KEY` / `OUTPUT_TYPE_MISMATCH` / `OUTPUT_SHAPE_MISMATCH`
-- `HISTORICAL_BUNDLE_DELETED` / `DISALLOWED_WEIGHT_IN_GIT`
+- `HISTORICAL_BUNDLE_DELETED` / `IMMUTABLE_BUNDLE_MODIFIED` / `DISALLOWED_WEIGHT_IN_GIT`
+- `INVALID_PUBLIC_KEY` (unparseable, non-canonical, identity, all-zero, or small-order Ed25519 key)
+- `UNAUTHORIZED_PUBLISHER_EDIT` / `UNAUTHORIZED_KEYRING_ACTOR` (publisher or keyring edits; review tier `maintainer_required`)
+- `DISALLOWED_DATA_LICENSE`
+- `OPSET_MISMATCH` (smoke: model `opset_import` differs from manifest `opset`)
 
 ### PR Workflows
 
@@ -86,7 +90,7 @@ Every verifier (`validate_registry.py`, `smoke_test_bundle.py`, `check_links.py`
    - Upload signed archive (`.zip` or `.tar.gz`) to off-git HTTPS release storage (GitHub Releases, S3, etc.).
    - Add `bundles/<org>/<name>/<version>.json` with all required fields and complete `.github/PULL_REQUEST_TEMPLATE.md`.
    - Run locally: `python3 tools/validate_registry.py --root .` and `python3 tools/smoke_test_bundle.py bundles/<org>/<name>/<version>.json --local-bundle <archive>`.
-   - Open PR. `registry-gate.yml` verifies schema, namespace ownership, `rco suspects` / `rco hidden-code`, and executes live ONNX smoke test. Verified publishers (`trusted: true`) fast-track; first-time publishers require maintainer review.
+   - Open PR. `registry-gate.yml` verifies schema, namespace ownership, `rco suspects --diff BASE HEAD --strict` / shared `check_hidden_code.py --strict`, and executes live ONNX smoke test. Verified publishers (`trusted: true`) fast-track; first-time publishers require maintainer review.
 3. **Yank a broken version:** open a PR editing `bundles/<org>/<name>/<version>.json` in place to set `"yanked": true`, `"yanked_at"`, and `"yanked_reason"`. Never delete historical version files.
 4. **File issues:**
    - Artifact accuracy/schema/retraining bugs -> bundle's `issues_url`.

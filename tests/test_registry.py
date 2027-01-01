@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
+import subprocess
 import json
 import zipfile
 from datetime import datetime, timezone
@@ -14,9 +16,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from hc_registry.catalog import build_catalog
+from hc_registry.links import link_status_document, render_summary_markdown
 from hc_registry.cli import main as cli_main
 from hc_registry.links import check_registry_links
-from hc_registry.smoke import smoke_test_bundle
+from hc_registry.smoke import onnx_default_opset, smoke_test_bundle
 from hc_registry.validator import validate_registry
 
 NOW = datetime(2027, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
@@ -188,7 +191,7 @@ def test_repo_root_validates_cleanly() -> None:
     res = validate_registry(repo_root, now=NOW)
     assert res.ok, res.findings
     assert res.publishers_checked >= 1
-    assert res.keys_checked >= 1
+    assert res.keys_checked == 0  # no signing key issued yet; placeholder keys are never committed
 
 
 def test_valid_bundle_and_real_onnx_smoke_pass(tmp_path: Path) -> None:
@@ -381,3 +384,228 @@ def test_cli_validate_and_build_catalog(tmp_path: Path) -> None:
     reg, _, _ = _make_signed_fixture(tmp_path)
     assert cli_main(["validate", "--root", str(reg), "--format", "json"]) == 0
     assert cli_main(["build-catalog", "--root", str(reg), "--output", str(tmp_path / "out"), "--format", "md"]) == 0
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _git(repo: Path, *args: str) -> str:
+    env = dict(os.environ, GIT_AUTHOR_NAME="registry-test", GIT_AUTHOR_EMAIL="registry-test" + chr(64) + "example.invalid",
+               GIT_COMMITTER_NAME="registry-test", GIT_COMMITTER_EMAIL="registry-test" + chr(64) + "example.invalid")
+    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True, env=env)
+    return proc.stdout.strip()
+
+
+def _commit_all(repo: Path, message: str) -> str:
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _git_fixture(tmp_path: Path, **kwargs) -> tuple[Path, Path, Path, str]:
+    reg, manifest_path, bundle_zip = _make_signed_fixture(tmp_path, **kwargs)
+    _git(reg, "init", "-q", "-b", "main")
+    base = _commit_all(reg, "base")
+    return reg, manifest_path, bundle_zip, base
+
+
+def _pr_validate(reg: Path, base: str, actor: str):
+    head = _commit_all(reg, "pr")
+    return cli_main(["validate", "--root", str(reg), "--pr-actor", actor, "--base-ref", base, "--head-ref", head, "--format", "json"])
+
+
+def _edit_json(path: Path, **updates) -> None:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.update(updates)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def test_root_keyring_has_no_placeholder_key() -> None:
+    tk = json.loads((REPO_ROOT / "trust-keys.json").read_text(encoding="utf-8"))
+    assert tk["keys"] == []
+    pub = json.loads((REPO_ROOT / "publishers" / "si4ai.json").read_text(encoding="utf-8"))
+    assert pub["key_ids"] == []
+    for entry in tk["keys"]:
+        assert base64.b64decode(entry["public_key_b64"]) != bytes(32)
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        base64.b64encode(bytes(32)).decode("ascii"),  # all-zero (order 4)
+        base64.b64encode(b"\x01" + bytes(31)).decode("ascii"),  # identity
+        base64.b64encode(bytes.fromhex("ec" + "ff" * 30 + "7f")).decode("ascii"),  # order 2
+        base64.b64encode(bytes.fromhex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05")).decode("ascii"),
+        "not base64!!",
+        base64.b64encode(bytes(31)).decode("ascii"),  # wrong length
+    ],
+)
+def test_invalid_or_low_order_public_keys_rejected(tmp_path: Path, bad_key: str) -> None:
+    reg, mpath, zpath = _make_signed_fixture(tmp_path, key_overrides={"public_key_b64": bad_key})
+    res = validate_registry(reg, now=NOW)
+    assert not res.ok
+    assert any(f.code == "INVALID_PUBLIC_KEY" for f in res.findings), res.findings
+    rep = smoke_test_bundle(mpath, reg / "trust-keys.json", local_bundle_path=zpath, now=NOW)
+    assert not rep.ok
+    assert rep.error_code == "INVALID_PUBLIC_KEY"
+
+
+def test_immutable_existing_version_rejects_sha_change_even_with_yank(tmp_path: Path) -> None:
+    reg, mpath, _, base = _git_fixture(tmp_path)
+    _edit_json(mpath, sha256="a" * 64)
+    assert _pr_validate(reg, base, "acme-release[bot]") == 1
+
+    reg2, mpath2, _, base2 = _git_fixture(tmp_path / "yank")
+    _edit_json(
+        mpath2,
+        yanked=True,
+        yanked_at="2027-05-01T00:00:00Z",
+        yanked_reason="superseded",
+        download_url="https://example.com/releases/replaced.zip",
+    )
+    assert _pr_validate(reg2, base2, "acme-release[bot]") == 1
+    res = validate_registry(
+        reg2,
+        now=NOW,
+        pr_actor="acme-release[bot]",
+        changed_files=["bundles/acme/text-guard/1.0.0.json"],
+        base_ref=base2,
+    )
+    assert any(f.code == "IMMUTABLE_BUNDLE_MODIFIED" and "download_url" in f.message for f in res.findings), res.findings
+
+
+def test_immutable_existing_version_allows_yank_only(tmp_path: Path) -> None:
+    reg, mpath, _, base = _git_fixture(tmp_path)
+    _edit_json(mpath, yanked=True, yanked_at="2027-05-01T00:00:00Z", yanked_reason="superseded")
+    assert _pr_validate(reg, base, "acme-release[bot]") == 0
+
+
+def test_new_bundle_version_is_not_treated_as_modification(tmp_path: Path) -> None:
+    reg, mpath, _, base = _git_fixture(tmp_path)
+    new_path = mpath.with_name("1.1.0.json")
+    data = json.loads(mpath.read_text(encoding="utf-8"))
+    data["version"] = "1.1.0"
+    new_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    assert _pr_validate(reg, base, "acme-release[bot]") == 0
+
+
+def test_cli_pr_actor_without_base_ref_fails_closed(tmp_path: Path) -> None:
+    reg, _, _ = _make_signed_fixture(tmp_path)
+    assert cli_main(["validate", "--root", str(reg), "--pr-actor", "acme-release[bot]", "--changed-files", "bundles/acme/text-guard/1.0.0.json"]) == 1
+
+
+def test_publisher_edit_by_unauthorized_actor_rejected_and_requires_maintainer(tmp_path: Path) -> None:
+    reg, _, _, base = _git_fixture(tmp_path)
+    pub_path = reg / "publishers" / "acme.json"
+    _edit_json(pub_path, authorized_github_actors=["acme-release[bot]", "random-attacker"])
+    head = _commit_all(reg, "pr")
+    changed = ["publishers/acme.json"]
+    res = validate_registry(reg, now=NOW, pr_actor="random-attacker", changed_files=changed, base_ref=base)
+    assert not res.ok
+    assert any(f.code == "UNAUTHORIZED_PUBLISHER_EDIT" for f in res.findings), res.findings
+    assert res.review_tier == "maintainer_required"
+    ok = validate_registry(reg, now=NOW, pr_actor="acme-release[bot]", changed_files=changed, base_ref=base)
+    assert ok.ok, ok.findings
+    assert ok.review_tier == "maintainer_required"
+    assert head
+
+
+def test_trust_keys_change_requires_maintainer_and_registry_maintainer_actor(tmp_path: Path) -> None:
+    reg, _, _, base = _git_fixture(tmp_path)
+    tk_path = reg / "trust-keys.json"
+    _edit_json(tk_path, ttl_seconds=7200)
+    res = validate_registry(reg, now=NOW, pr_actor="acme-release[bot]", changed_files=["trust-keys.json"], base_ref=base)
+    assert res.review_tier == "maintainer_required"
+    # acme is not a registry maintainer and the base has no publishers/si4ai.json
+    assert not res.ok
+    assert any(f.code == "UNAUTHORIZED_KEYRING_ACTOR" for f in res.findings), res.findings
+
+
+def test_new_publisher_registration_requires_maintainer(tmp_path: Path) -> None:
+    reg, _, _, base = _git_fixture(tmp_path)
+    src = json.loads((reg / "publishers" / "acme.json").read_text(encoding="utf-8"))
+    src.update({"org": "neworg", "key_ids": [], "trusted": False})
+    (reg / "publishers" / "neworg.json").write_text(json.dumps(src, indent=2), encoding="utf-8")
+    res = validate_registry(reg, now=NOW, pr_actor="someone", changed_files=["publishers/neworg.json"], base_ref=base)
+    assert res.ok, res.findings
+    assert res.review_tier == "maintainer_required"
+
+
+def test_rights_attested_false_rejected(tmp_path: Path) -> None:
+    reg, _, _ = _make_signed_fixture(
+        tmp_path,
+        manifest_overrides={
+            "training_data": {
+                "summary": "Synthetic unit-test data with zero personal information.",
+                "pii_free_attested": True,
+                "rights_attested": False,
+            }
+        },
+    )
+    res = validate_registry(reg, now=NOW)
+    assert not res.ok
+    assert any(f.code == "MISSING_RIGHTS_ATTESTATION" for f in res.findings)
+
+
+@pytest.mark.parametrize("bad", ["proprietary", "TODO", "unlicensed", "CC-BY-NC-4.0", ""])
+def test_data_license_outside_spdx_allowlist_rejected(tmp_path: Path, bad: str) -> None:
+    reg, _, _ = _make_signed_fixture(tmp_path, manifest_overrides={"data_license": bad})
+    res = validate_registry(reg, now=NOW)
+    assert not res.ok
+    assert any(f.code == "DISALLOWED_DATA_LICENSE" for f in res.findings)
+
+
+def test_smoke_rejects_declared_opset_mismatch(tmp_path: Path) -> None:
+    reg, mpath, zpath = _make_signed_fixture(tmp_path, manifest_overrides={"opset": 20})
+    assert onnx_default_opset(_build_identity_onnx(opset=13)) == 13
+    rep = smoke_test_bundle(mpath, reg / "trust-keys.json", local_bundle_path=zpath, now=NOW)
+    assert not rep.ok
+    assert rep.error_code == "OPSET_MISMATCH"
+
+
+def test_link_rot_reports_unavailable_status_and_summary(tmp_path: Path) -> None:
+    reg, _, _ = _make_signed_fixture(tmp_path)
+    bad = check_registry_links(reg, fetcher=lambda url, t: (False, 404, "HTTP 404"))
+    assert bad["items"][0]["status"] == "unavailable"
+    assert bad["unavailable_count"] == 1
+    good = check_registry_links(reg, fetcher=lambda url, t: (True, 200, None))
+    assert good["items"][0]["status"] == "available"
+    summary = render_summary_markdown(bad)
+    assert "UNAVAILABLE: acme/text-guard@1.0.0" in summary
+    assert link_status_document(bad)["bundles"] == {"acme/text-guard@1.0.0": "unavailable"}
+
+    (reg / "link-status.json").write_text(json.dumps(link_status_document(bad)), encoding="utf-8")
+    out = tmp_path / "site"
+    assert build_catalog(reg, out)["ok"] is True
+    idx = json.loads((out / "index.json").read_text(encoding="utf-8"))
+    assert idx["bundles"][0]["link_status"] == "unavailable"
+    assert "unavailable" in (out / "index.html").read_text(encoding="utf-8")
+
+
+def test_check_links_tool_runs_on_python310_syntax(tmp_path: Path) -> None:
+    proc = subprocess.run(
+        [os.sys.executable, str(REPO_ROOT / "tools" / "check_links.py"), "--root", str(REPO_ROOT), "--format", "json"],
+        capture_output=True,
+        text=True,
+        env=dict(os.environ, PYTHONPATH=str(REPO_ROOT / "src")),
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["ok"] is True
+
+
+def test_catalog_includes_private_vulnerability_reporting_link(tmp_path: Path) -> None:
+    reg, _, _ = _make_signed_fixture(tmp_path)
+    out = tmp_path / "site"
+    build_catalog(reg, out)
+    html = (out / "index.html").read_text(encoding="utf-8")
+    assert "https://github.com/si4ai/hc-registry/security/advisories/new" in html
+    assert "https://github.com/si4ai/hc-registry/security/advisories/new" in (out / "llms.txt").read_text(encoding="utf-8")
+
+
+def test_catalog_refuses_invalid_registry(tmp_path: Path) -> None:
+    reg, _, _ = _make_signed_fixture(tmp_path, manifest_overrides={"license": "GPL-3.0"})
+    out = tmp_path / "site"
+    res = build_catalog(reg, out)
+    assert res["ok"] is False
+    assert not (out / "index.json").exists()
+    assert cli_main(["build-catalog", "--root", str(reg), "--output", str(out)]) == 1

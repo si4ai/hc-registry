@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import subprocess
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -14,6 +15,25 @@ from urllib.parse import urlparse
 from packaging.version import InvalidVersion, Version
 
 ALLOWED_LICENSES = frozenset({"Apache-2.0", "MIT"})
+# SPDX identifiers accepted for training-data licensing (open data / open source only).
+ALLOWED_DATA_LICENSES = frozenset(
+    {
+        "CC0-1.0",
+        "CC-BY-4.0",
+        "CC-BY-SA-4.0",
+        "ODC-By-1.0",
+        "ODbL-1.0",
+        "PDDL-1.0",
+        "CDLA-Permissive-1.0",
+        "CDLA-Permissive-2.0",
+        "Apache-2.0",
+        "MIT",
+        "BSD-3-Clause",
+    }
+)
+# Only these manifest fields may change on an already-published bundle version.
+MUTABLE_BUNDLE_FIELDS = frozenset({"yanked", "yanked_at", "yanked_reason"})
+REGISTRY_MAINTAINER_ORG = "si4ai"
 ALLOWED_BUNDLE_FORMATS = frozenset({"hc-onnx-v1", "hc-bundle-v1"})
 ALLOWED_OUTPUT_TYPES = frozenset({"string", "number", "integer", "boolean", "array", "object"})
 ORG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,38}$")
@@ -87,6 +107,60 @@ def _load_json(path: Path, findings: list[ValidationFinding], rel: str) -> Any |
         return None
 
 
+_ED_P = 2**255 - 19
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_IDENTITY = (0, 1)
+
+
+def _ed_recover_x(y: int, sign: int) -> int | None:
+    if y >= _ED_P:
+        return None
+    xx = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_P - 2, _ED_P) % _ED_P
+    if xx == 0:
+        return None if sign else 0
+    x = pow(xx, (_ED_P + 3) // 8, _ED_P)
+    if (x * x - xx) % _ED_P != 0:
+        x = x * pow(2, (_ED_P - 1) // 4, _ED_P) % _ED_P
+    if (x * x - xx) % _ED_P != 0:
+        return None
+    if (x & 1) != sign:
+        x = _ED_P - x
+    return x
+
+
+def _ed_add(p1: tuple[int, int], p2: tuple[int, int]) -> tuple[int, int]:
+    x1, y1 = p1
+    x2, y2 = p2
+    t = _ED_D * x1 * x2 * y1 * y2 % _ED_P
+    x3 = (x1 * y2 + x2 * y1) * pow(1 + t, _ED_P - 2, _ED_P) % _ED_P
+    y3 = (y1 * y2 + x1 * x2) * pow(1 - t, _ED_P - 2, _ED_P) % _ED_P
+    return (x3, y3)
+
+
+def ed25519_public_key_problem(raw: bytes) -> str | None:
+    """explain why a 32-byte Ed25519 public key is unusable, or None if it is a valid prime-order key.
+
+    Rejects non-canonical encodings, encodings that are not curve points, the identity,
+    and every other small-order (torsion) point, including the all-zero encoding.
+    """
+    if len(raw) != 32:
+        return f"ed25519 public key must decode to 32 bytes, got {len(raw)}"
+    value = int.from_bytes(raw, "little")
+    sign = value >> 255
+    y = value & ((1 << 255) - 1)
+    x = _ed_recover_x(y, sign)
+    if x is None:
+        return "ed25519 public key is not a canonical encoding of a curve point"
+    point = (x, y)
+    if point == _ED_IDENTITY:
+        return "ed25519 public key is the identity point"
+    doubled = _ed_add(point, point)
+    quadrupled = _ed_add(doubled, doubled)
+    if _ed_add(quadrupled, quadrupled) == _ED_IDENTITY:
+        return "ed25519 public key is a small-order (low-order) point"
+    return None
+
+
 def validate_trust_keys(
     trust_keys_path: Path,
     findings: list[ValidationFinding],
@@ -139,12 +213,12 @@ def validate_trust_keys(
         else:
             try:
                 raw = base64.b64decode(pub_b64.encode("ascii"), validate=True)
-                if len(raw) != 32:
-                    findings.append(
-                        ValidationFinding("INVALID_PUBLIC_KEY_LENGTH", epath, f"ed25519 public key must decode to 32 bytes, got {len(raw)}")
-                    )
             except Exception:
                 findings.append(ValidationFinding("INVALID_PUBLIC_KEY", epath, "public_key_b64 is not valid base64"))
+            else:
+                problem = ed25519_public_key_problem(raw)
+                if problem is not None:
+                    findings.append(ValidationFinding("INVALID_PUBLIC_KEY", epath, problem))
 
         created = parse_iso8601(entry.get("created_at"))
         not_after = parse_iso8601(entry.get("not_after"))
@@ -213,8 +287,8 @@ def validate_publishers(
             findings.append(ValidationFinding("INVALID_TEAMS", rel, "authorized_github_teams must be a list of 'org/team' strings"))
 
         key_ids = data.get("key_ids")
-        if not isinstance(key_ids, list) or not key_ids or not all(isinstance(k, str) and KEY_ID_RE.match(k) for k in key_ids):
-            findings.append(ValidationFinding("INVALID_KEY_IDS", rel, "key_ids must be a non-empty list of valid key IDs"))
+        if not isinstance(key_ids, list) or not all(isinstance(k, str) and KEY_ID_RE.match(k) for k in key_ids):
+            findings.append(ValidationFinding("INVALID_KEY_IDS", rel, "key_ids must be a list of valid key IDs (empty until a key is issued)"))
         else:
             for kid in key_ids:
                 kentry = keys_index.get(kid)
@@ -268,10 +342,21 @@ def _validate_bundle_manifest(
     if version != path_version or not isinstance(version, str) or not VERSION_RE.match(version):
         findings.append(ValidationFinding("VERSION_MISMATCH", rel, f"manifest version '{version}' must match path version '{path_version}'"))
 
-    for req_str in ("summary", "task", "domain", "model_backend", "cycle_id", "operating_profile", "data_license"):
+    for req_str in ("summary", "task", "domain", "model_backend", "cycle_id", "operating_profile"):
         val = data.get(req_str)
         if not isinstance(val, str) or not val.strip():
             findings.append(ValidationFinding("MISSING_FIELD", rel, f"{req_str} must be a non-empty string"))
+
+    # Gate: training-data license must be a known open SPDX identifier
+    data_lic = data.get("data_license")
+    if not isinstance(data_lic, str) or data_lic not in ALLOWED_DATA_LICENSES:
+        findings.append(
+            ValidationFinding(
+                "DISALLOWED_DATA_LICENSE",
+                rel,
+                f"data_license must be one of {sorted(ALLOWED_DATA_LICENSES)}, got {data_lic!r}",
+            )
+        )
 
     # Gate: SPDX license allowlist (Apache-2.0 or MIT only)
     lic = data.get("license")
@@ -444,6 +529,139 @@ def _validate_bundle_manifest(
     return data
 
 
+def _norm_path(path: str) -> str:
+    norm = path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False)
+
+
+def git_pr_file_changes(root: Path, base_ref: str, head_ref: str = "HEAD") -> tuple[list[str], list[str]]:
+    """return (changed, deleted) paths between base_ref and head_ref.
+
+    Renames are reported as a deletion of the old path plus an addition of the new path.
+    Raises RuntimeError when git cannot compute the diff (fail closed).
+    """
+    proc = _git(root, "diff", "--name-status", "--no-renames", base_ref, head_ref)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git diff {base_ref} {head_ref} failed: {proc.stderr.strip()}")
+    changed: list[str] = []
+    deleted: list[str] = []
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if parts[0].startswith("D"):
+            deleted.append(parts[-1])
+        else:
+            changed.append(parts[-1])
+    return changed, deleted
+
+
+def _git_show_json(root: Path, ref: str, path: str) -> tuple[bool, Any]:
+    """return (exists_in_ref, parsed JSON or none)."""
+    proc = _git(root, "show", f"{ref}:{path}")
+    if proc.returncode != 0:
+        return False, None
+    try:
+        return True, json.loads(proc.stdout)
+    except ValueError:
+        return True, None
+
+
+def _git_ref_ok(root: Path, ref: str) -> bool:
+    return _git(root, "rev-parse", "--verify", "--quiet", ref + "^{commit}").returncode == 0
+
+
+def _actor_authorized(actor: str | None, pub: dict[str, Any] | None, teams: set[str]) -> bool:
+    if pub is None or not actor:
+        return False
+    actors = {str(a).lower() for a in pub.get("authorized_github_actors", []) if isinstance(a, str)}
+    allowed_teams = {str(t).lower() for t in pub.get("authorized_github_teams", []) if isinstance(t, str)}
+    return actor.lower() in actors or bool({t.lower() for t in teams} & allowed_teams)
+
+
+_MISSING = object()
+
+
+def _check_pr_against_base(
+    root: Path,
+    base_ref: str,
+    changed: list[str],
+    deleted: list[str],
+    pr_actor: str | None,
+    teams: set[str],
+    findings: list[ValidationFinding],
+) -> None:
+    """Check bundle version immutability and publisher/keyring ownership against the PR base commit."""
+    for norm in changed:
+        parts = norm.split("/")
+        if not (norm.startswith("bundles/") and norm.endswith(".json") and len(parts) == 4):
+            continue
+        existed, base_data = _git_show_json(root, base_ref, norm)
+        if not existed:
+            continue
+        if not isinstance(base_data, dict):
+            findings.append(ValidationFinding("IMMUTABLE_BUNDLE_MODIFIED", norm, "base manifest is unreadable; refusing modification"))
+            continue
+        try:
+            head_data = json.loads((root / norm).read_text(encoding="utf-8"))
+        except Exception:
+            head_data = None
+        if not isinstance(head_data, dict):
+            findings.append(ValidationFinding("IMMUTABLE_BUNDLE_MODIFIED", norm, "modified manifest is unreadable"))
+            continue
+        diff_fields = sorted(
+            key
+            for key in set(base_data) | set(head_data)
+            if key not in MUTABLE_BUNDLE_FIELDS
+            and (base_data.get(key, _MISSING) != head_data.get(key, _MISSING) or (key in base_data) != (key in head_data))
+        )
+        if diff_fields:
+            findings.append(
+                ValidationFinding(
+                    "IMMUTABLE_BUNDLE_MODIFIED",
+                    norm,
+                    "published bundle versions are immutable except yanked/yanked_at/yanked_reason; changed: "
+                    + ", ".join(diff_fields),
+                )
+            )
+
+    _, base_si4ai = _git_show_json(root, base_ref, f"publishers/{REGISTRY_MAINTAINER_ORG}.json")
+    base_si4ai_pub = base_si4ai if isinstance(base_si4ai, dict) else None
+
+    for norm in changed + deleted:
+        if norm == "trust-keys.json":
+            if not _actor_authorized(pr_actor, base_si4ai_pub, teams):
+                findings.append(
+                    ValidationFinding(
+                        "UNAUTHORIZED_KEYRING_ACTOR",
+                        norm,
+                        f"PR actor '{pr_actor}' is not a registry maintainer authorized in publishers/{REGISTRY_MAINTAINER_ORG}.json",
+                    )
+                )
+            continue
+        if not (norm.startswith("publishers/") and norm.endswith(".json") and norm.count("/") == 1):
+            continue
+        existed, base_pub = _git_show_json(root, base_ref, norm)
+        if not existed:
+            # new namespace registration: may be proposed by any actor, always maintainer_required.
+            continue
+        base_pub_dict = base_pub if isinstance(base_pub, dict) else None
+        if not (_actor_authorized(pr_actor, base_pub_dict, teams) or _actor_authorized(pr_actor, base_si4ai_pub, teams)):
+            findings.append(
+                ValidationFinding(
+                    "UNAUTHORIZED_PUBLISHER_EDIT",
+                    norm,
+                    f"PR actor '{pr_actor}' is not authorized to modify existing publisher record {norm}",
+                )
+            )
+
+
 def validate_registry(
     root: Path,
     *,
@@ -452,6 +670,7 @@ def validate_registry(
     pr_teams: list[str] | None = None,
     changed_files: list[str] | None = None,
     deleted_files: list[str] | None = None,
+    base_ref: str | None = None,
 ) -> ValidationResult:
     """Validate the entire registry tree and optional PR namespace ownership."""
     check_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -487,13 +706,14 @@ def validate_registry(
                 )
             )
 
-    # Gate: PR namespace ownership & tiered review classification
+    # Gate: PR namespace ownership, publisher/keyring ownership & tiered review classification
     review_tier = "none"
     if changed_files is not None and pr_actor is not None:
         teams_set = set(pr_teams or [])
         touched_orgs: set[str] = set()
-        for cpath in changed_files:
-            norm = cpath.replace("\\", "/").lstrip("./")
+        norm_changed = [_norm_path(c) for c in changed_files]
+        norm_deleted = [_norm_path(d) for d in deleted_files or []]
+        for norm in norm_changed:
             if not norm.startswith("bundles/") or norm == "bundles/.gitkeep":
                 continue
             parts = norm.split("/")
@@ -507,9 +727,7 @@ def validate_registry(
                     ValidationFinding("UNAUTHORIZED_NAMESPACE", norm, f"namespace '{org}' has no publishers/{org}.json record")
                 )
                 continue
-            actors = set(pub.get("authorized_github_actors", []))
-            allowed_teams = set(pub.get("authorized_github_teams", []))
-            if pr_actor not in actors and not (teams_set & allowed_teams):
+            if not _actor_authorized(pr_actor, pub, teams_set):
                 findings.append(
                     ValidationFinding(
                         "UNAUTHORIZED_NAMESPACE_ACTOR",
@@ -520,6 +738,21 @@ def validate_registry(
         if touched_orgs:
             all_trusted = all(publishers.get(o, {}).get("trusted") is True for o in touched_orgs)
             review_tier = "verified-publisher" if all_trusted else "first-time-publisher"
+
+        ownership_paths = [
+            pth
+            for pth in norm_changed + norm_deleted
+            if pth == "trust-keys.json" or (pth.startswith("publishers/") and pth.endswith(".json"))
+        ]
+        if ownership_paths:
+            # Ownership and keyring changes always need a maintainer, never tier "none".
+            review_tier = "maintainer_required"
+
+        if base_ref is not None:
+            if not _git_ref_ok(root, base_ref):
+                findings.append(ValidationFinding("INVALID_BASE_REF", ".", f"base ref '{base_ref}' is not a commit"))
+            else:
+                _check_pr_against_base(root, base_ref, norm_changed, norm_deleted, pr_actor, teams_set, findings)
 
     return ValidationResult(
         ok=len(findings) == 0,

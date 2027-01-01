@@ -6,10 +6,14 @@ import json
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
+
+from hc_registry.validator import validate_registry
 from typing import Any
 
 REGISTRY_REPO_URL = "https://github.com/si4ai/hc-registry"
 REGISTRY_ISSUES_URL = "https://github.com/si4ai/hc-registry/issues"
+REGISTRY_SECURITY_REPORT_URL = "https://github.com/si4ai/hc-registry/security/advisories/new"
+LINK_STATUS_FILE = "link-status.json"
 PAGES_BASE_URL = "https://si4ai.github.io/hc-registry"
 
 
@@ -21,7 +25,29 @@ def build_catalog(
 ) -> dict[str, Any]:
     """Build static searchable catalog (index.json, index.html, llms.txt) and mirror sparse index."""
     out = output_dir or (root / "site")
+
+    # Fail closed: never publish a catalog for a registry that does not validate.
+    validation = validate_registry(root)
+    if not validation.ok:
+        return {
+            "ok": False,
+            "output_dir": str(out),
+            "bundle_count": 0,
+            "files": [],
+            "findings": [f.to_dict() for f in validation.findings],
+        }
     out.mkdir(parents=True, exist_ok=True)
+
+    link_status: dict[str, str] = {}
+    status_path = root / LINK_STATUS_FILE
+    if status_path.is_file():
+        try:
+            status_doc = json.loads(status_path.read_text(encoding="utf-8"))
+            raw_status = status_doc.get("bundles", {}) if isinstance(status_doc, dict) else {}
+            if isinstance(raw_status, dict):
+                link_status = {str(k): str(v) for k, v in raw_status.items()}
+        except ValueError:
+            link_status = {}
 
     publishers: dict[str, dict[str, Any]] = {}
     pub_dir = root / "publishers"
@@ -65,6 +91,7 @@ def build_catalog(
                     "key_id": data["key_id"],
                     "trusted_publisher": bool(pub.get("trusted", False)),
                     "yanked": bool(data.get("yanked", False)),
+                    "link_status": link_status.get(f"{org}/{name}@{version}", "unknown"),
                     "yanked_reason": data.get("yanked_reason"),
                     "published_at": data["published_at"],
                     "manifest_path": rel,
@@ -78,6 +105,7 @@ def build_catalog(
         "generated_at": ts,
         "registry_repo_url": REGISTRY_REPO_URL,
         "registry_issues_url": REGISTRY_ISSUES_URL,
+        "registry_security_report_url": REGISTRY_SECURITY_REPORT_URL,
         "trust_keys_url": f"{PAGES_BASE_URL}/trust-keys.json",
         "bundle_count": len(entries),
         "bundles": entries,
@@ -117,6 +145,7 @@ def _render_llms_txt(bundle_count: int) -> str:
         f"- Agent Reference & Schemas: {REGISTRY_REPO_URL}/blob/main/README.md\n"
         f"- Security & Takedown Policy: {REGISTRY_REPO_URL}/blob/main/SECURITY.md\n"
         f"- Registry Escalation Issues: {REGISTRY_ISSUES_URL}\n"
+        f"- Private Vulnerability Reporting: {REGISTRY_SECURITY_REPORT_URL}\n"
     )
 
 
@@ -147,6 +176,7 @@ def _render_html(index_doc: dict[str, Any]) -> str:
   .badge { font-size:0.75rem; padding:0.15rem 0.5rem; border-radius:999px; border:1px solid var(--border); color:var(--muted); }
   .badge.trusted { border-color:var(--ok); color:var(--ok); }
   .badge.yanked { border-color:var(--bad); color:var(--bad); font-weight:600; }
+  .badge.unavailable { border-color:var(--bad); color:var(--bad); font-weight:600; }
   .stats { display:grid; grid-template-columns:repeat(3,1fr); gap:0.4rem; background:#0d1117; border:1px solid var(--border); border-radius:6px; padding:0.5rem; font-size:0.82rem; }
   .stats div span { display:block; color:var(--muted); font-size:0.72rem; }
   pre { margin:0; background:#0d1117; border:1px solid var(--border); border-radius:6px; padding:0.5rem 0.65rem; font-size:0.82rem; overflow-x:auto; }
@@ -165,6 +195,7 @@ def _render_html(index_doc: dict[str, Any]) -> str:
     <a href="./trust-keys.json">trust-keys.json</a>
     <a href="./llms.txt">llms.txt</a>
     <a href="__REGISTRY_ISSUES_URL__">Registry escalation</a>
+    <a href="__REGISTRY_SECURITY_REPORT_URL__">Report a vulnerability privately</a>
   </div>
 </header>
 <main>
@@ -222,6 +253,7 @@ function render() {
       + '<span class="badge">' + esc(b.license) + '</span>'
       + (b.trusted_publisher ? '<span class="badge trusted">verified</span>' : '')
       + (b.yanked ? '<span class="badge yanked">YANKED</span>' : '')
+      + (b.link_status === 'unavailable' ? '<span class="badge unavailable">unavailable</span>' : '')
       + '</div>'
       + '<div style="font-size:0.9rem;color:var(--muted);">' + esc(b.summary) + '</div>'
       + '<div class="row"><span class="badge">' + esc(b.task) + '</span><span class="badge">' + esc(b.domain) + '</span><span class="badge">opset ' + esc(b.opset) + '</span></div>'
@@ -236,4 +268,6 @@ render();
 </script>
 </body>
 </html>
-""".replace("__EMBEDDED_JSON__", embedded_json).replace("__REGISTRY_ISSUES_URL__", REGISTRY_ISSUES_URL)
+""".replace("__EMBEDDED_JSON__", embedded_json).replace("__REGISTRY_ISSUES_URL__", REGISTRY_ISSUES_URL).replace(
+        "__REGISTRY_SECURITY_REPORT_URL__", REGISTRY_SECURITY_REPORT_URL
+    )

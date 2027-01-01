@@ -10,7 +10,7 @@ from hc_registry import __version__
 from hc_registry.catalog import build_catalog
 from hc_registry.links import check_registry_links
 from hc_registry.smoke import DEFAULT_RUNTIME_VERSION, smoke_test_bundle
-from hc_registry.validator import validate_registry
+from hc_registry.validator import git_pr_file_changes, validate_registry
 
 
 def _print_result(data: dict, fmt: str) -> None:
@@ -42,6 +42,8 @@ def main(argv: list[str] | None = None) -> int:
     p_val.add_argument("--pr-teams", default="", help="Comma-separated GitHub org/team slugs for PR actor")
     p_val.add_argument("--changed-files", nargs="*", default=None, help="Added/modified file paths in PR")
     p_val.add_argument("--deleted-files", nargs="*", default=None, help="Deleted file paths in PR")
+    p_val.add_argument("--base-ref", default=None, help="PR base commit; enables immutability and publisher-ownership diff checks")
+    p_val.add_argument("--head-ref", default="HEAD", help="PR head commit used with --base-ref when --changed-files is omitted")
     p_val.add_argument("--format", choices=["md", "json"], default="md")
 
     p_smoke = sub.add_parser("smoke-test", help="Verify SHA-256, Ed25519 signature, allowlist, runtime version, and ONNX inference.")
@@ -65,12 +67,24 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "validate":
         teams = [t.strip() for t in args.pr_teams.split(",") if t.strip()] if args.pr_teams else None
+        if args.pr_actor is not None and not args.base_ref:
+            print("status: FAIL\n- [MISSING_BASE_REF] .: --pr-actor requires --base-ref so immutability and ownership are checked against the base commit")
+            return 1
+        changed_files = args.changed_files
+        deleted_files = args.deleted_files
+        if args.base_ref and changed_files is None and deleted_files is None:
+            try:
+                changed_files, deleted_files = git_pr_file_changes(Path(args.root), args.base_ref, args.head_ref)
+            except RuntimeError as exc:
+                print(f"status: FAIL\n- [GIT_DIFF_FAILED] .: {exc}")
+                return 1
         res = validate_registry(
             Path(args.root),
             pr_actor=args.pr_actor,
             pr_teams=teams,
-            changed_files=args.changed_files,
-            deleted_files=args.deleted_files,
+            changed_files=changed_files,
+            deleted_files=deleted_files,
+            base_ref=args.base_ref,
         )
         _print_result(res.to_dict(), args.format)
         return 0 if res.ok else 1

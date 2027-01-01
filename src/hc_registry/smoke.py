@@ -18,7 +18,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from packaging.version import Version
 
-from hc_registry.validator import is_https_url, parse_iso8601
+from hc_registry.validator import ed25519_public_key_problem, is_https_url, parse_iso8601
 
 ALLOWED_EXACT_NAMES = frozenset({"manifest.json", "SIGNATURE", "README.md", "LICENSE"})
 ALLOWED_EXTENSIONS = frozenset({".onnx"})
@@ -97,7 +97,13 @@ def verify_key_and_signature(
     if not_after is None or not_after <= check_now:
         raise SmokeTestError("EXPIRED_KEY", f"key_id '{key_id}' expired at {kentry.get('not_after')}")
 
-    pub_bytes = base64.b64decode(kentry["public_key_b64"].encode("ascii"), validate=True)
+    try:
+        pub_bytes = base64.b64decode(str(kentry.get("public_key_b64", "")).encode("ascii"), validate=True)
+    except Exception as exc:
+        raise SmokeTestError("INVALID_PUBLIC_KEY", f"key_id '{key_id}' public_key_b64 is not valid base64") from exc
+    problem = ed25519_public_key_problem(pub_bytes)
+    if problem is not None:
+        raise SmokeTestError("INVALID_PUBLIC_KEY", f"key_id '{key_id}': {problem}")
     sig_bytes = base64.b64decode(manifest["signature_ed25519"].encode("ascii"), validate=True)
     pub_key = Ed25519PublicKey.from_public_bytes(pub_bytes)
     try:
@@ -187,6 +193,73 @@ def _infer_shape(val: Any) -> list[int]:
             break
         cur = cur[0]
     return shape
+
+
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    while True:
+        if pos >= len(buf) or shift > 63:
+            raise SmokeTestError("INVALID_ONNX_MODEL", "malformed protobuf varint in ONNX model")
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not b & 0x80:
+            return result, pos
+        shift += 7
+
+
+def _iter_protobuf_fields(buf: bytes):
+    pos = 0
+    while pos < len(buf):
+        key, pos = _read_varint(buf, pos)
+        field_num, wire = key >> 3, key & 0x07
+        if wire == 0:
+            val, pos = _read_varint(buf, pos)
+            yield field_num, val
+        elif wire == 2:
+            length, pos = _read_varint(buf, pos)
+            if pos + length > len(buf):
+                raise SmokeTestError("INVALID_ONNX_MODEL", "truncated length-delimited field in ONNX model")
+            yield field_num, buf[pos : pos + length]
+            pos += length
+        elif wire == 1:
+            pos += 8
+        elif wire == 5:
+            pos += 4
+        else:
+            raise SmokeTestError("INVALID_ONNX_MODEL", f"unsupported protobuf wire type {wire} in ONNX model")
+
+
+def onnx_default_opset(model_bytes: bytes) -> int | None:
+    """return the ai.onnx opset version declared in ModelProto.opset_import (field 8), or None."""
+    found: int | None = None
+    for field_num, value in _iter_protobuf_fields(model_bytes):
+        if field_num != 8 or not isinstance(value, bytes):
+            continue
+        domain = ""
+        version: int | None = None
+        for sub_num, sub_val in _iter_protobuf_fields(value):
+            if sub_num == 1 and isinstance(sub_val, bytes):
+                domain = sub_val.decode("utf-8", errors="replace")
+            elif sub_num == 2 and isinstance(sub_val, int):
+                version = sub_val
+        if domain in ("", "ai.onnx") and version is not None:
+            found = version if found is None else max(found, version)
+    return found
+
+
+def verify_onnx_opset(onnx_files: list[Path], manifest: dict[str, Any]) -> None:
+    declared = manifest.get("opset")
+    for model in onnx_files:
+        actual = onnx_default_opset(model.read_bytes())
+        if actual is None:
+            raise SmokeTestError("OPSET_MISSING", f"ONNX model '{model.name}' declares no ai.onnx opset_import")
+        if actual != declared:
+            raise SmokeTestError(
+                "OPSET_MISMATCH",
+                f"ONNX model '{model.name}' opset_import {actual} != manifest opset {declared}",
+            )
 
 
 def _run_onnx_smoke(onnx_files: list[Path], example_input: dict[str, Any]) -> dict[str, Any]:
@@ -317,6 +390,9 @@ def smoke_test_bundle(
             extract_dir.mkdir()
             files_verified = extract_and_verify_archive(archive_path, extract_dir)
             onnx_files = sorted(extract_dir.rglob("*.onnx"))
+            if not onnx_files:
+                raise SmokeTestError("MISSING_ONNX_MODEL", "bundle contains no .onnx file")
+            verify_onnx_opset(onnx_files, manifest)
 
             actual_output = _run_onnx_smoke(onnx_files, manifest["example_input"])
             verify_expected_output(actual_output, manifest["expected_output"])
