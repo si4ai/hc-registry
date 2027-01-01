@@ -84,7 +84,7 @@ def build_catalog(
                     "target_perf_range": data["target_perf_range"],
                     "min_runtime_version": data["min_runtime_version"],
                     "max_runtime_version": data.get("max_runtime_version"),
-                    "opset": data["opset"],
+                    "opset": data.get("opset"),
                     "download_url": data["download_url"],
                     "sha256": data["sha256"],
                     "size_bytes": data["size_bytes"],
