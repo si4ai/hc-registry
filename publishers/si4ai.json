@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0",
+  "org": "si4ai",
+  "display_name": "si4ai",
+  "trusted": true,
+  "authorized_github_actors": [
+    "si4ai-builder[bot]",
+    "si4ai-release[bot]",
+    "si4ai-validator[bot]"
+  ],
+  "authorized_github_teams": [
+    "si4ai/maintainers"
+  ],
+  "key_ids": [
+    "si4ai-release-2027-01"
+  ],
+  "contact_url": "https://github.com/si4ai/hc-registry/issues"
+}

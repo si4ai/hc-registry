@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hc-registry"
+version = "0.1.0"
+description = "Public signed artifact registry tooling and index schema for hybrid-classifier (hc) bundles"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = [
+    "cryptography>=41.0.0",
+    "packaging>=23.0",
+]
+
+[project.optional-dependencies]
+runtime = [
+    "onnxruntime>=1.16.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "onnxruntime>=1.16.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/si4ai/hc-registry"
+Repository = "https://github.com/si4ai/hc-registry"
+Issues = "https://github.com/si4ai/hc-registry/issues"
+
+[project.scripts]
+hc-registry = "hc_registry.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

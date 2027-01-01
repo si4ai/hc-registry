@@ -1,0 +1,47 @@
+name: link-rot
+
+on:
+  schedule:
+    # Weekly Monday 11:15 UTC (3:15 AM PT)
+    - cron: "15 11 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check_links:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Install registry tooling
+        run: pip install -e .
+      - name: HEAD-check non-yanked download_url entries
+        run: |
+          set +e
+          python3 tools/check_links.py --root . --format json > /tmp/link_rot.json
+          RC=$?
+          set -e
+          cat /tmp/link_rot.json
+          python3 -c '
+          import json
+          d = json.load(open("/tmp/link_rot.json"))
+          lines = [
+              "### Weekly Link-Rot Report",
+              f"- Checked: {d["checked"]}",
+              f"- Broken: {d["broken_count"]}",
+          ]
+          for item in d["items"]:
+              if not item["ok"]:
+                  lines.append(f"- BROKEN: {item["bundle_id"]} -> {item["url"]} ({item["error"]})")
+          print("\n".join(lines))
+          ' >> "$GITHUB_STEP_SUMMARY"
+          exit $RC
