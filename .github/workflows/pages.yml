@@ -4,11 +4,15 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_run:
+    workflows: [link-rot]
+    types: [completed]
 
 permissions:
   contents: read
   pages: write
   id-token: write
+  actions: read
 
 concurrency:
   group: pages
@@ -29,8 +33,31 @@ jobs:
         run: pip install -e .
       - name: Validate registry before publishing
         run: python3 tools/validate_registry.py --root . --format md
+      - name: Generate link-status.json for Pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_run" ] && [ -n "$RUN_ID" ]; then
+            if ! gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name link-status --dir .; then
+              echo "link-status artifact unavailable from run $RUN_ID; regenerating locally."
+            fi
+          fi
+          if [ ! -f link-status.json ]; then
+            # check_links exits 1 when a link is broken but still writes link-status.json;
+            # the published file records that state. Fail only if no status file was written.
+            rc=0
+            python3 tools/check_links.py --root . --format json --status-out link-status.json || rc=$?
+            if [ ! -s link-status.json ]; then
+              echo "link-status.json was not written (exit $rc)."
+              exit 1
+            fi
+          fi
       - name: Build static catalog (index.json, index.html, llms.txt)
-        run: python3 tools/build_catalog.py --root . --output site --format md
+        run: |
+          python3 tools/build_catalog.py --root . --output site --format md
+          cp link-status.json site/link-status.json
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:

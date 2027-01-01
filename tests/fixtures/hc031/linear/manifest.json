@@ -1,0 +1,61 @@
+{
+  "artifact_type": "linear_classifier",
+  "artifact_version": "v0010",
+  "classifier": "rco_concepts",
+  "files": [
+    {
+      "path": "calibration.json",
+      "sha256": "efddf36ac68072f96492d0d6d86798dffbaf43a5af92f468895c82996cdc0862",
+      "size_bytes": 1470
+    },
+    {
+      "path": "head_linear.json",
+      "sha256": "ac98f63812892798faddec6d5cb35dc18cfae1c3622722ae563e2166f4c25883",
+      "size_bytes": 3857
+    },
+    {
+      "path": "parity_fixtures.jsonl",
+      "sha256": "9718c2ce9610a9ecabfe97c46b71074cd4aaf6db2115d90492707db69eed8502",
+      "size_bytes": 72505
+    }
+  ],
+  "license": {
+    "identifier": "Apache-2.0"
+  },
+  "runtime_hint": "blas_linear",
+  "schema_version": "hc.bundle.v1",
+  "signatures": [],
+  "stat_block": {
+    "advisory": true,
+    "eval_set_digest": "sha256:9718c2ce9610a9ecabfe97c46b71074cd4aaf6db2115d90492707db69eed8502",
+    "eval_split": "test_holdout",
+    "gray_band": {
+      "policy": "threshold_band"
+    },
+    "hardware_target": "cpu-fp32",
+    "label_coverage": 1.0,
+    "label_source": "gold",
+    "lineage": {
+      "artifact_version": "v0010",
+      "producer_loop": "export",
+      "run_id": "export:rco_concepts:v0010",
+      "schema_version": "hc.bundle.v1"
+    },
+    "metrics": {},
+    "model_backend": "linear_logistic",
+    "n_samples": 57,
+    "operating_profile": "balanced",
+    "routing_rates": {
+      "accept": 0.789474,
+      "gray": 0.140351,
+      "reject": 0.070175
+    },
+    "target_perf_range": {
+      "gray_high": 0.5,
+      "gray_low": 0.4,
+      "operating_profile": "balanced",
+      "preferred_error": "equal"
+    }
+  },
+  "target": "cpu"
+}

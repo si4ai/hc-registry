@@ -34,7 +34,18 @@ ALLOWED_DATA_LICENSES = frozenset(
 # Only these manifest fields may change on an already-published bundle version.
 MUTABLE_BUNDLE_FIELDS = frozenset({"yanked", "yanked_at", "yanked_reason"})
 REGISTRY_MAINTAINER_ORG = "si4ai"
-ALLOWED_BUNDLE_FORMATS = frozenset({"hc-onnx-v1", "hc-bundle-v1"})
+# Registry bundle_format identifiers.
+# hc 0.3.1 manifest.json names the bundle kind in artifact_type: "onnx_classifier" or
+# "linear_classifier". The v0.1 registry identifiers hc-onnx-v1 and hc-bundle-v1 stay
+# accepted as ONNX aliases. safetensors_json, json_linear and json_tree are the other
+# safe zero-pickle formats accepted by registry v0.2.
+ONNX_BUNDLE_FORMATS = frozenset({"hc-onnx-v1", "hc-bundle-v1", "onnx_classifier", "onnx_fused"})
+SAFETENSORS_BUNDLE_FORMATS = frozenset({"safetensors_json"})
+JSON_LINEAR_BUNDLE_FORMATS = frozenset({"linear_classifier", "json_linear"})
+JSON_TREE_BUNDLE_FORMATS = frozenset({"json_tree"})
+ALLOWED_BUNDLE_FORMATS = (
+    ONNX_BUNDLE_FORMATS | SAFETENSORS_BUNDLE_FORMATS | JSON_LINEAR_BUNDLE_FORMATS | JSON_TREE_BUNDLE_FORMATS
+)
 ALLOWED_OUTPUT_TYPES = frozenset({"string", "number", "integer", "boolean", "array", "object"})
 ORG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,38}$")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -413,7 +424,10 @@ def _validate_bundle_manifest(
                 findings.append(ValidationFinding("INVALID_MAX_RUNTIME_VERSION", rel, f"invalid max_runtime_version: {max_rt_raw!r}"))
 
     opset = data.get("opset")
-    if not isinstance(opset, int) or isinstance(opset, bool) or not (7 <= opset <= 25):
+    onnx_format = data.get("bundle_format") in ONNX_BUNDLE_FORMATS or data.get("bundle_format") not in ALLOWED_BUNDLE_FORMATS
+    if opset is None and not onnx_format:
+        pass  # opset applies to ONNX bundles only
+    elif not isinstance(opset, int) or isinstance(opset, bool) or not (7 <= opset <= 25):
         findings.append(ValidationFinding("INVALID_OPSET", rel, "opset must be an integer between 7 and 25"))
 
     # Gate: off-git download metadata & signature
@@ -650,6 +664,24 @@ def _check_pr_against_base(
         existed, base_pub = _git_show_json(root, base_ref, norm)
         if not existed:
             # new namespace registration: may be proposed by any actor, always maintainer_required.
+            # A new publisher may not self-declare trusted: true; only registry maintainers may.
+            try:
+                head_pub = json.loads((root / norm).read_text(encoding="utf-8"))
+            except Exception:
+                head_pub = None
+            if (
+                isinstance(head_pub, dict)
+                and head_pub.get("trusted") is True
+                and not _actor_authorized(pr_actor, base_si4ai_pub, teams)
+            ):
+                findings.append(
+                    ValidationFinding(
+                        "UNAUTHORIZED_TRUSTED_PUBLISHER",
+                        norm,
+                        f"new publisher record {norm} sets trusted: true, which only a registry maintainer "
+                        f"authorized in publishers/{REGISTRY_MAINTAINER_ORG}.json may set; propose trusted: false",
+                    )
+                )
             continue
         base_pub_dict = base_pub if isinstance(base_pub, dict) else None
         if not (_actor_authorized(pr_actor, base_pub_dict, teams) or _actor_authorized(pr_actor, base_si4ai_pub, teams)):

@@ -18,10 +18,28 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from packaging.version import Version
 
-from hc_registry.validator import ed25519_public_key_problem, is_https_url, parse_iso8601
+from hc_registry.validator import (
+    JSON_LINEAR_BUNDLE_FORMATS,
+    JSON_TREE_BUNDLE_FORMATS,
+    ONNX_BUNDLE_FORMATS,
+    SAFETENSORS_BUNDLE_FORMATS,
+    ed25519_public_key_problem,
+    is_https_url,
+    parse_iso8601,
+)
 
 ALLOWED_EXACT_NAMES = frozenset({"manifest.json", "SIGNATURE", "README.md", "LICENSE"})
-ALLOWED_EXTENSIONS = frozenset({".onnx"})
+# Per-format archive allowlists. hc 0.3.1 bundles also carry calibration.json,
+# head_linear.json and parity_fixtures.jsonl next to model.onnx.
+FORMAT_EXTENSIONS: dict[str, frozenset[str]] = {
+    "onnx": frozenset({".onnx", ".json", ".jsonl"}),
+    "safetensors": frozenset({".safetensors", ".json"}),
+    "json": frozenset({".json", ".jsonl"}),
+}
+BANNED_SUFFIXES = frozenset(
+    {".pkl", ".pickle", ".joblib", ".pt", ".pth", ".ckpt", ".py", ".pyc", ".pyo", ".so", ".dll", ".dylib", ".exe", ".bin"}
+)
+HC_BUNDLE_SCHEMA = "hc.bundle.v1"
 DEFAULT_RUNTIME_VERSION = "0.3.1"
 
 
@@ -60,7 +78,16 @@ class SmokeTestReport:
         }
 
 
-def _check_allowlist_path(member_path: str) -> str:
+def format_family(bundle_format: Any) -> str:
+    """map a registry bundle_format to its archive family: onnx, safetensors, or json."""
+    if bundle_format in SAFETENSORS_BUNDLE_FORMATS:
+        return "safetensors"
+    if bundle_format in JSON_LINEAR_BUNDLE_FORMATS or bundle_format in JSON_TREE_BUNDLE_FORMATS:
+        return "json"
+    return "onnx"
+
+
+def _check_allowlist_path(member_path: str, family: str = "onnx") -> str:
     norm = member_path.replace("\\", "/")
     if norm.startswith("/") or norm.startswith("~"):
         raise SmokeTestError("DISALLOWED_PATH", f"absolute path forbidden in bundle: {member_path!r}")
@@ -71,8 +98,13 @@ def _check_allowlist_path(member_path: str) -> str:
         raise SmokeTestError("DISALLOWED_PATH", f"empty path in bundle: {member_path!r}")
     name = parts[-1]
     suffix = Path(name).suffix.lower()
-    if name not in ALLOWED_EXACT_NAMES and suffix not in ALLOWED_EXTENSIONS:
-        raise SmokeTestError("DISALLOWED_BUNDLE_FILE", f"disallowed file in bundle: {member_path!r}")
+    if suffix in BANNED_SUFFIXES:
+        raise SmokeTestError("DISALLOWED_BUNDLE_FILE", f"banned pickle/code file in bundle: {member_path!r}")
+    if name not in ALLOWED_EXACT_NAMES and suffix not in FORMAT_EXTENSIONS[family]:
+        raise SmokeTestError(
+            "DISALLOWED_BUNDLE_FILE",
+            f"disallowed file in {family} bundle: {member_path!r}",
+        )
     return "/".join(parts)
 
 
@@ -130,7 +162,7 @@ def verify_runtime_compat(manifest: dict[str, Any], runtime_version: str) -> Non
             )
 
 
-def extract_and_verify_archive(archive_path: Path, dest_dir: Path) -> list[str]:
+def extract_and_verify_archive(archive_path: Path, dest_dir: Path, family: str = "onnx") -> list[str]:
     """Extract zip or tar.gz archive after enforcing strict file allowlist and no symlinks/traversal."""
     verified: list[str] = []
     if zipfile.is_zipfile(archive_path):
@@ -141,7 +173,7 @@ def extract_and_verify_archive(archive_path: Path, dest_dir: Path) -> list[str]:
                 # Reject symlinks in zip (Unix mode 0o120000)
                 if (info.external_attr >> 16) & 0o170000 == 0o120000:
                     raise SmokeTestError("DISALLOWED_SYMLINK", f"symlink forbidden in bundle: {info.filename!r}")
-                clean_rel = _check_allowlist_path(info.filename)
+                clean_rel = _check_allowlist_path(info.filename, family)
                 target = dest_dir / clean_rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(zf.read(info))
@@ -155,7 +187,7 @@ def extract_and_verify_archive(archive_path: Path, dest_dir: Path) -> list[str]:
                     continue
                 if member.issym() or member.islnk() or not member.isfile():
                     raise SmokeTestError("DISALLOWED_ARCHIVE_MEMBER", f"non-regular file forbidden in bundle: {member.name!r}")
-                clean_rel = _check_allowlist_path(member.name)
+                clean_rel = _check_allowlist_path(member.name, family)
                 src = tf.extractfile(member)
                 if src is None:
                     raise SmokeTestError("ARCHIVE_READ_ERROR", f"failed to read {member.name!r}")
@@ -388,13 +420,25 @@ def smoke_test_bundle(
 
             extract_dir = tmp_dir / "extracted"
             extract_dir.mkdir()
-            files_verified = extract_and_verify_archive(archive_path, extract_dir)
-            onnx_files = sorted(extract_dir.rglob("*.onnx"))
-            if not onnx_files:
-                raise SmokeTestError("MISSING_ONNX_MODEL", "bundle contains no .onnx file")
-            verify_onnx_opset(onnx_files, manifest)
+            family = format_family(manifest.get("bundle_format"))
+            files_verified = extract_and_verify_archive(archive_path, extract_dir, family)
+            bundle_root = _bundle_root(extract_dir)
 
-            actual_output = _run_onnx_smoke(onnx_files, manifest["example_input"])
+            if _is_hc_bundle(bundle_root):
+                # hc 0.3.1 signed bundle: verify + smoke-score through hc-runtime.
+                actual_output = _run_hc_runtime(bundle_root, manifest, trust_keys, tmp_dir)
+                if family == "onnx":
+                    onnx_files = sorted(bundle_root.rglob("*.onnx"))
+                    if onnx_files and manifest.get("opset") is not None:
+                        verify_onnx_opset(onnx_files, manifest)
+            elif family == "onnx":
+                onnx_files = sorted(bundle_root.rglob("*.onnx"))
+                if not onnx_files:
+                    raise SmokeTestError("MISSING_ONNX_MODEL", "bundle contains no .onnx file")
+                verify_onnx_opset(onnx_files, manifest)
+                actual_output = _run_onnx_smoke(onnx_files, manifest["example_input"])
+            else:
+                actual_output = _run_safe_format_smoke(bundle_root, manifest, family)
             verify_expected_output(actual_output, manifest["expected_output"])
 
             return SmokeTestReport(
@@ -418,3 +462,268 @@ def smoke_test_bundle(
             error_code=exc.code,
             error_message=exc.message,
         )
+
+
+def _bundle_root(extract_dir: Path) -> Path:
+    """return the directory holding manifest.json, descending into a single wrapper directory."""
+    if (extract_dir / "manifest.json").is_file():
+        return extract_dir
+    children = [c for c in extract_dir.iterdir()]
+    if len(children) == 1 and children[0].is_dir() and (children[0] / "manifest.json").is_file():
+        return children[0]
+    return extract_dir
+
+
+def _is_hc_bundle(root: Path) -> bool:
+    mpath = root / "manifest.json"
+    if not mpath.is_file():
+        return False
+    try:
+        data = json.loads(mpath.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    return isinstance(data, dict) and data.get("schema_version") == HC_BUNDLE_SCHEMA
+
+
+def _hc_runtime_command() -> list[str] | None:
+    import shutil
+    import sys
+
+    exe = shutil.which("hc-runtime")
+    if exe:
+        return [exe]
+    try:
+        import hc_runtime  # noqa: F401
+    except ImportError:
+        return None
+    return [sys.executable, "-m", "hc_runtime.cli"]
+
+
+def _run_hc_runtime(bundle_dir: Path, manifest: dict[str, Any], trust_keys: dict[str, Any], tmp_dir: Path) -> dict[str, Any]:
+    """Verify and smoke-score an hc 0.3.1 bundle (onnx_classifier or linear_classifier) with hc-runtime."""
+    import subprocess
+
+    cmd = _hc_runtime_command()
+    if cmd is None:
+        raise SmokeTestError("HC_RUNTIME_MISSING", "hc-runtime (hybrid-classifier 0.3.1 runtime_pkg) is required to smoke hc bundles")
+
+    inner = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
+    artifact_type = inner.get("artifact_type")
+    declared = manifest.get("bundle_format")
+    if artifact_type == "onnx_classifier" and declared not in ONNX_BUNDLE_FORMATS:
+        raise SmokeTestError("BUNDLE_FORMAT_MISMATCH", f"inner artifact_type onnx_classifier but registry bundle_format {declared!r}")
+    if artifact_type == "linear_classifier" and declared not in JSON_LINEAR_BUNDLE_FORMATS:
+        raise SmokeTestError("BUNDLE_FORMAT_MISMATCH", f"inner artifact_type linear_classifier but registry bundle_format {declared!r}")
+    if artifact_type not in ("onnx_classifier", "linear_classifier"):
+        raise SmokeTestError("UNSUPPORTED_ARTIFACT_TYPE", f"hc bundle artifact_type {artifact_type!r} is not a safe hc 0.3.1 type")
+
+    # Registry trust-keys.json -> hc-runtime keyring (pubkey_b64 / alg).
+    anchors = []
+    for k in trust_keys.get("keys", []):
+        if not isinstance(k, dict):
+            continue
+        anchors.append(
+            {
+                "key_id": k.get("key_id"),
+                "alg": k.get("algorithm", "ed25519"),
+                "pubkey_b64": k.get("public_key_b64"),
+                "status": "revoked" if k.get("revoked") is True else "active",
+                **({"not_after": k["not_after"]} if isinstance(k.get("not_after"), str) else {}),
+            }
+        )
+    keyring_path = tmp_dir / "hc-runtime-keyring.json"
+    keyring_path.write_text(json.dumps({"keys": anchors}), encoding="utf-8")
+
+    signed = bool(inner.get("signatures"))
+    base = [*cmd]
+    key_args = ["--keyring", str(keyring_path)] if signed else ["--allow-unsigned"]
+    verify = subprocess.run(
+        [*base, "verify", str(bundle_dir), *key_args],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if verify.returncode != 0:
+        raise SmokeTestError("HC_RUNTIME_VERIFY_FAILED", (verify.stdout + verify.stderr).strip()[:500])
+
+    example = manifest["example_input"]
+    features = example.get("features") if isinstance(example, dict) else None
+    if not isinstance(features, list):
+        raise SmokeTestError("EXAMPLE_INPUT_MISMATCH", "hc bundle example_input must be {\"features\": [numbers]}")
+    score_cmd = [*base, "score", str(bundle_dir), *key_args, "--features", json.dumps(features), "--format", "json"]
+    if artifact_type == "onnx_classifier" and (bundle_dir / "model.onnx").is_file():
+        score_cmd += ["--runtime", "onnxruntime-cpu"]
+    score = subprocess.run(score_cmd, capture_output=True, text=True, timeout=120, check=False)
+    if score.returncode not in (0, 1, 2):
+        raise SmokeTestError("HC_RUNTIME_SCORE_FAILED", (score.stdout + score.stderr).strip()[:500])
+    try:
+        decision = json.loads(score.stdout)
+    except ValueError as exc:
+        raise SmokeTestError("HC_RUNTIME_SCORE_FAILED", f"hc-runtime score output is not JSON: {score.stdout[:200]!r}") from exc
+    if not isinstance(decision, dict):
+        raise SmokeTestError("HC_RUNTIME_SCORE_FAILED", "hc-runtime score output is not an object")
+    if artifact_type == "onnx_classifier" and decision.get("runtime_used") != "onnxruntime-cpu":
+        raise SmokeTestError(
+            "HC_RUNTIME_SCORE_FAILED",
+            f"onnx_classifier scored by {decision.get('runtime_used')!r}, expected onnxruntime-cpu",
+        )
+    return decision
+
+
+def _load_json_file(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        raise SmokeTestError("INVALID_JSON_MODEL", f"{path.name} is not valid JSON: {exc}") from exc
+
+
+def _features_from_example(example: Any) -> list[float]:
+    feats = example.get("features") if isinstance(example, dict) else None
+    if not isinstance(feats, list) or not feats:
+        raise SmokeTestError("EXAMPLE_INPUT_MISMATCH", "example_input must be {\"features\": [numbers]}")
+    out: list[float] = []
+    for v in feats:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise SmokeTestError("EXAMPLE_INPUT_MISMATCH", "features must be finite numbers")
+        out.append(float(v))
+    return out
+
+
+def _score_linear_head(head: dict[str, Any], x: list[float]) -> dict[str, Any]:
+    import math
+
+    if not isinstance(head, dict):
+        raise SmokeTestError("INVALID_JSON_MODEL", "linear head must be a JSON object")
+    kind = head.get("type")
+    dims = int(head.get("dims", len(x)))
+    if len(x) != dims:
+        raise SmokeTestError("EXAMPLE_INPUT_MISMATCH", f"expected feature dim {dims}, got {len(x)}")
+    labels = list(head.get("labels", ()))
+    logits: dict[str, float] = {}
+    if kind == "linear_logistic":
+        for label in labels:
+            w = [float(v) for v in head["weights"][label]]
+            b = float(head["biases"][label])
+            logits[label] = b + sum(wi * xi for wi, xi in zip(w, x))
+    elif kind == "prototype":
+        norm = math.sqrt(sum(v * v for v in x)) or 1.0
+        xn = [v / norm for v in x]
+        scale = float(head.get("scale", 1.0))
+        for label in labels:
+            pos = [float(v) for v in head["positive"][label]]
+            neg = [float(v) for v in head["negative"][label]]
+            sim_pos = sum(a * b for a, b in zip(xn, pos))
+            sim_neg = sum(a * b for a, b in zip(xn, neg))
+            logits[label] = max(-60.0, min(60.0, scale * (sim_pos - sim_neg)))
+    else:
+        raise SmokeTestError("INVALID_JSON_MODEL", f"unsupported linear head type {kind!r}")
+    return {"logits": logits, "labels": labels}
+
+
+def _score_tree(model: dict[str, Any], x: list[float]) -> dict[str, Any]:
+    nodes = model.get("nodes") if isinstance(model, dict) else None
+    if not isinstance(nodes, list) or not nodes:
+        raise SmokeTestError("INVALID_JSON_MODEL", "json_tree model must contain a non-empty nodes array")
+    idx = 0
+    seen = 0
+    while True:
+        seen += 1
+        if seen > len(nodes) + 1 or not isinstance(idx, int) or idx < 0 or idx >= len(nodes):
+            raise SmokeTestError("INVALID_JSON_MODEL", "json_tree traversal left the node array")
+        node = nodes[idx]
+        if not isinstance(node, dict):
+            raise SmokeTestError("INVALID_JSON_MODEL", "json_tree node must be an object")
+        if "leaf" in node:
+            leaf = node["leaf"]
+            if isinstance(leaf, dict):
+                return {"scores": leaf, "label": max(leaf, key=leaf.get) if leaf else None}
+            return {"label": leaf}
+        feat = node.get("feature")
+        thr = node.get("threshold")
+        if not isinstance(feat, int) or isinstance(feat, bool) or feat < 0 or feat >= len(x):
+            raise SmokeTestError("INVALID_JSON_MODEL", f"json_tree node feature {feat!r} out of range")
+        if isinstance(thr, bool) or not isinstance(thr, (int, float)):
+            raise SmokeTestError("INVALID_JSON_MODEL", "json_tree node threshold must be a number")
+        idx = node.get("left") if x[feat] <= float(thr) else node.get("right")
+
+
+def _read_safetensors(path: Path) -> dict[str, list[float]]:
+    """parse a safetensors file (8-byte little-endian header length, JSON header, raw tensor bytes)."""
+    import struct
+
+    raw = path.read_bytes()
+    if len(raw) < 8:
+        raise SmokeTestError("INVALID_SAFETENSORS", f"{path.name} is too short")
+    (hlen,) = struct.unpack("<Q", raw[:8])
+    if hlen > len(raw) - 8 or hlen > 100_000_000:
+        raise SmokeTestError("INVALID_SAFETENSORS", f"{path.name} header length is invalid")
+    try:
+        header = json.loads(raw[8 : 8 + hlen].decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise SmokeTestError("INVALID_SAFETENSORS", f"{path.name} header is not JSON") from exc
+    if not isinstance(header, dict):
+        raise SmokeTestError("INVALID_SAFETENSORS", f"{path.name} header must be an object")
+    body = raw[8 + hlen :]
+    tensors: dict[str, list[float]] = {}
+    for name, meta in header.items():
+        if name == "__metadata__":
+            continue
+        if not isinstance(meta, dict) or meta.get("dtype") not in ("F32", "F64"):
+            raise SmokeTestError("INVALID_SAFETENSORS", f"tensor {name!r} must use dtype F32 or F64")
+        offsets = meta.get("data_offsets")
+        if not (isinstance(offsets, list) and len(offsets) == 2 and all(isinstance(o, int) for o in offsets)):
+            raise SmokeTestError("INVALID_SAFETENSORS", f"tensor {name!r} has invalid data_offsets")
+        start, end = offsets
+        if start < 0 or end < start or end > len(body):
+            raise SmokeTestError("INVALID_SAFETENSORS", f"tensor {name!r} offsets out of range")
+        chunk = body[start:end]
+        width = 4 if meta["dtype"] == "F32" else 8
+        if len(chunk) % width:
+            raise SmokeTestError("INVALID_SAFETENSORS", f"tensor {name!r} byte length is not aligned")
+        fmt = "<" + ("f" if width == 4 else "d") * (len(chunk) // width)
+        tensors[name] = list(struct.unpack(fmt, chunk))
+    return tensors
+
+
+def _run_safe_format_smoke(root: Path, manifest: dict[str, Any], family: str) -> dict[str, Any]:
+    fmt = manifest.get("bundle_format")
+    x = _features_from_example(manifest["example_input"])
+    if family == "safetensors":
+        st_files = sorted(root.rglob("*.safetensors"))
+        if not st_files:
+            raise SmokeTestError("MISSING_SAFETENSORS_MODEL", "safetensors_json bundle contains no .safetensors file")
+        meta_path = root / "model.json"
+        if not meta_path.is_file():
+            raise SmokeTestError("MISSING_MODEL_JSON", "safetensors_json bundle must contain model.json")
+        meta = _load_json_file(meta_path)
+        tensors = _read_safetensors(st_files[0])
+        if not isinstance(meta, dict):
+            raise SmokeTestError("INVALID_JSON_MODEL", "model.json must be an object")
+        labels = list(meta.get("labels", ()))
+        weights = tensors.get(str(meta.get("weights_tensor", "weights")))
+        biases = tensors.get(str(meta.get("biases_tensor", "biases")))
+        if weights is None or biases is None:
+            raise SmokeTestError("INVALID_SAFETENSORS", "safetensors file must contain weights and biases tensors")
+        dims = int(meta.get("dims", len(x)))
+        head = {
+            "type": "linear_logistic",
+            "dims": dims,
+            "labels": labels,
+            "weights": {lab: weights[i * dims : (i + 1) * dims] for i, lab in enumerate(labels)},
+            "biases": {lab: biases[i] for i, lab in enumerate(labels) if i < len(biases)},
+        }
+        return _score_linear_head(head, x)
+    if fmt in JSON_TREE_BUNDLE_FORMATS:
+        model_path = root / "model.json"
+        if not model_path.is_file():
+            model_path = root / "tree.json"
+        if not model_path.is_file():
+            raise SmokeTestError("MISSING_MODEL_JSON", "json_tree bundle must contain model.json or tree.json")
+        return _score_tree(_load_json_file(model_path), x)
+    head_path = root / "head_linear.json"
+    if not head_path.is_file():
+        head_path = root / "model.json"
+    if not head_path.is_file():
+        raise SmokeTestError("MISSING_MODEL_JSON", "pure-JSON linear bundle must contain head_linear.json or model.json")
+    return _score_linear_head(_load_json_file(head_path), x)

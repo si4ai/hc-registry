@@ -20,7 +20,6 @@
     "operating_profile",
     "target_perf_range",
     "min_runtime_version",
-    "opset",
     "download_url",
     "sha256",
     "size_bytes",
@@ -82,9 +81,16 @@
     "bundle_format": {
       "type": "string",
       "enum": [
+        "hc-bundle-v1",
         "hc-onnx-v1",
-        "hc-bundle-v1"
-      ]
+        "json_linear",
+        "json_tree",
+        "linear_classifier",
+        "onnx_classifier",
+        "onnx_fused",
+        "safetensors_json"
+      ],
+      "description": "safe zero-pickle format. ONNX: onnx_classifier (hc 0.3.1 artifact_type), onnx_fused, hc-onnx-v1, hc-bundle-v1. SafeTensors + JSON: safetensors_json. Pure JSON: linear_classifier (hc 0.3.1 artifact_type), json_linear, json_tree. Pickle, joblib, and PyTorch formats are banned."
     },
     "model_backend": {
       "type": "string",
@@ -275,5 +281,29 @@
       ],
       "maxLength": 500
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "bundle_format": {
+            "enum": [
+              "hc-bundle-v1",
+              "hc-onnx-v1",
+              "onnx_classifier",
+              "onnx_fused"
+            ]
+          }
+        },
+        "required": [
+          "bundle_format"
+        ]
+      },
+      "then": {
+        "required": [
+          "opset"
+        ]
+      }
+    }
+  ]
 }

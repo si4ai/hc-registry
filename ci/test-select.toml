@@ -1,0 +1,21 @@
+# test-selection map read by si4ai/.github tools/gate_plan.py and check_hidden_code.py.
+# [[rule]] paths list every executable path so strict hidden-code checks can map changes.
+
+[[rule]]
+paths = [
+  "src/**",
+  "src/hc_registry/**",
+  "tools/**",
+  "tests/**",
+  "ci/**",
+  "schemas/**",
+  "bundles/**",
+  "publishers/**",
+  "pyproject.toml",
+]
+jobs = ["pytest", "pytest_py311", "pytest_py313", "pack"]
+
+[path_map]
+"src/hc_registry/**" = ["tests/test_registry.py", "tests/test_v02_formats.py"]
+"tools/**" = ["tests/test_registry.py", "tests/test_v02_formats.py"]
+"tests/**" = ["tests/test_registry.py", "tests/test_v02_formats.py"]
