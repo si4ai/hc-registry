@@ -509,12 +509,11 @@ def _run_hc_runtime(
     tmp_dir: Path,
     *,
     example_input: dict[str, Any] | None = None,
-    verify: bool = True,
 ) -> dict[str, Any]:
     """Verify and smoke-score an hc 0.3.1 bundle (onnx_classifier or linear_classifier) with hc-runtime.
 
-    example_input overrides manifest example_input (used for canary rows); verify=False skips the
-    hc-runtime verify step when the same extracted bundle was already verified in this run.
+    example_input overrides manifest example_input (used for canary rows). Every call runs
+    hc-runtime verify on the bundle before scoring it.
     """
     import subprocess
 
@@ -552,16 +551,15 @@ def _run_hc_runtime(
     signed = bool(inner.get("signatures"))
     base = [*cmd]
     key_args = ["--keyring", str(keyring_path)] if signed else ["--allow-unsigned"]
-    if verify:
-        verified = subprocess.run(
-            [*base, "verify", str(bundle_dir), *key_args],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-        if verified.returncode != 0:
-            raise SmokeTestError("HC_RUNTIME_VERIFY_FAILED", (verified.stdout + verified.stderr).strip()[:500])
+    verified = subprocess.run(
+        [*base, "verify", str(bundle_dir), *key_args],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if verified.returncode != 0:
+        raise SmokeTestError("HC_RUNTIME_VERIFY_FAILED", (verified.stdout + verified.stderr).strip()[:500])
 
     example = manifest["example_input"] if example_input is None else example_input
     features = example.get("features") if isinstance(example, dict) else None
@@ -611,7 +609,7 @@ def run_canary_cases(
         raise SmokeTestError("INVALID_CANARY_CASES", problem)
     actual: list[str] = []
     for i, case in enumerate(cases):
-        out = _run_hc_runtime(bundle_root, manifest, trust_keys, tmp_dir, example_input=case["input"], verify=False)
+        out = _run_hc_runtime(bundle_root, manifest, trust_keys, tmp_dir, example_input=case["input"])
         decision = out.get("decision")
         if decision not in CANARY_DECISIONS:
             raise SmokeTestError("CANARY_DECISION_MISSING", f"canary_cases[{i}] produced no accept/reject/gray decision: {decision!r}")
