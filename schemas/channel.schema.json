@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://si4ai.github.io/hc-registry/schemas/channel.schema.json",
+  "title": "hc-registry channel pointer",
+  "description": "mutable channel pointer at channels/<org>/<name>.json. promotion and rollback edit this file, never a published version manifest. A missing file or a null/absent channel means that channel is unset; a missing channel is never treated as stable.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "org",
+    "name",
+    "updated_at",
+    "channels"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "org": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,38}$"
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "channels": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "stable": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+([+-][A-Za-z0-9.-]+)?$",
+          "description": "Version promoted to stable, or null when no version is stable. Must name an existing, non-yanked bundles/<org>/<name>/<version>.json."
+        },
+        "shadow": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+([+-][A-Za-z0-9.-]+)?$",
+          "description": "Version under shadow evaluation, or null. Must name an existing, non-yanked bundles/<org>/<name>/<version>.json."
+        }
+      }
+    }
+  }
+}
