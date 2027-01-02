@@ -891,7 +891,9 @@ def validate_registry(
         touched_orgs: set[str] = set()
         norm_changed = [_norm_path(c) for c in changed_files]
         norm_deleted = [_norm_path(d) for d in deleted_files or []]
-        for norm in norm_changed:
+        # Deleted channel pointers need the same namespace authorization and review tier as edits.
+        deleted_channels = [d for d in norm_deleted if d.startswith("channels/")]
+        for norm in norm_changed + deleted_channels:
             if not ((norm.startswith("bundles/") and norm != "bundles/.gitkeep") or norm.startswith("channels/")):
                 continue
             parts = norm.split("/")

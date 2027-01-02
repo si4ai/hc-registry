@@ -11,8 +11,8 @@ import pytest
 
 from hc_registry.catalog import build_catalog
 from hc_registry.smoke import smoke_test_bundle
-from hc_registry.validator import validate_registry
-from test_registry import NOW, _make_signed_fixture
+from hc_registry.validator import git_pr_file_changes, validate_registry
+from test_registry import NOW, _commit_all, _git_fixture, _make_signed_fixture
 
 HC_LINEAR = Path(__file__).resolve().parent / "fixtures" / "hc031" / "linear"
 ZEROS = {"features": [0.0] * 64}
@@ -155,6 +155,61 @@ def test_channel_edit_requires_namespace_authorization(tmp_path: Path) -> None:
         deleted_files=[],
     )
     assert ok.ok, ok.findings
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+@pytest.mark.parametrize("via_git", [False, True])
+def test_channel_deletion_requires_namespace_authorization(tmp_path: Path, trusted: bool, via_git: bool) -> None:
+    reg, _, _, _ = _git_fixture(tmp_path, trusted=trusted)
+    rel = "channels/acme/text-guard.json"
+    path = _write_channels(reg, _pointer(stable="1.0.0"))
+    base = _commit_all(reg, "add channel pointer")
+    path.unlink()
+    head = _commit_all(reg, "delete channel pointer")
+
+    changed, deleted = [], [rel]
+    if via_git:
+        changed, deleted = git_pr_file_changes(reg, base, head)
+        assert changed == []
+        assert deleted == [rel]
+    tier = "verified-publisher" if trusted else "first-time-publisher"
+    res = validate_registry(
+        reg,
+        now=NOW,
+        pr_actor="outsider[bot]",
+        changed_files=changed,
+        deleted_files=deleted,
+        base_ref=base,
+    )
+    assert not res.ok
+    assert any(f.code == "UNAUTHORIZED_NAMESPACE_ACTOR" and f.path == rel for f in res.findings), res.findings
+    assert res.review_tier == tier
+    ok = validate_registry(
+        reg,
+        now=NOW,
+        pr_actor="acme-release[bot]",
+        changed_files=changed,
+        deleted_files=deleted,
+        base_ref=base,
+    )
+    assert ok.ok, ok.findings
+    assert ok.review_tier == tier
+
+
+@pytest.mark.parametrize(
+    ("rel", "code"),
+    [
+        ("channels/acme/nested/extra.txt", "UNAUTHORIZED_NAMESPACE_ACTOR"),
+        ("channels/stray.json", "UNAUTHORIZED_NAMESPACE"),
+        ("channels/unknown/text-guard.json", "UNAUTHORIZED_NAMESPACE"),
+    ],
+)
+def test_any_deleted_channel_path_requires_authorization(tmp_path: Path, rel: str, code: str) -> None:
+    reg, _, _ = _make_signed_fixture(tmp_path)
+    res = validate_registry(reg, now=NOW, pr_actor="outsider[bot]", changed_files=[], deleted_files=[rel])
+    assert not res.ok
+    assert any(f.code == code and f.path == rel for f in res.findings), res.findings
+    assert res.review_tier != "none"
 
 
 # --- catalog index.json ---------------------------------------------------------
