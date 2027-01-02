@@ -191,7 +191,7 @@ def test_repo_root_validates_cleanly() -> None:
     res = validate_registry(repo_root, now=NOW)
     assert res.ok, res.findings
     assert res.publishers_checked >= 1
-    assert res.keys_checked == 0  # no signing key issued yet; placeholder keys are never committed
+    assert res.keys_checked == 1
 
 
 def test_valid_bundle_and_real_onnx_smoke_pass(tmp_path: Path) -> None:
@@ -425,9 +425,9 @@ def _edit_json(path: Path, **updates) -> None:
 
 def test_root_keyring_has_no_placeholder_key() -> None:
     tk = json.loads((REPO_ROOT / "trust-keys.json").read_text(encoding="utf-8"))
-    assert tk["keys"] == []
+    assert [(entry["key_id"], entry["org"]) for entry in tk["keys"]] == [("si4ai-2027-01", "si4ai")]
     pub = json.loads((REPO_ROOT / "publishers" / "si4ai.json").read_text(encoding="utf-8"))
-    assert pub["key_ids"] == []
+    assert pub["key_ids"] == ["si4ai-2027-01"]
     for entry in tk["keys"]:
         assert base64.b64decode(entry["public_key_b64"]) != bytes(32)
 
