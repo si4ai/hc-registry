@@ -540,6 +540,18 @@ def _validate_bundle_manifest(
                         ValidationFinding("EXPIRED_KEY", rel, f"key_id '{key_id}' expired at {kentry.get('not_after')}")
                     )
 
+    # Gate: optional consumer feature contract and independent canary rows
+    if "feature_schema" in data and data["feature_schema"] is not None:
+        fs = data["feature_schema"]
+        if not ((isinstance(fs, str) and fs.strip()) or isinstance(fs, dict)):
+            findings.append(
+                ValidationFinding("INVALID_FEATURE_SCHEMA", rel, "feature_schema must be a non-empty string or an object")
+            )
+    if "canary_cases" in data and data["canary_cases"] is not None:
+        problem = canary_cases_problem(data["canary_cases"])
+        if problem is not None:
+            findings.append(ValidationFinding("INVALID_CANARY_CASES", rel, problem))
+
     return data
 
 
@@ -694,6 +706,132 @@ def _check_pr_against_base(
             )
 
 
+CANARY_DECISIONS = frozenset({"accept", "reject", "gray"})
+CANARY_CASE_KEYS = frozenset({"input", "expected_decision", "note"})
+CHANNEL_NAMES = ("stable", "shadow")
+CHANNEL_KEYS = frozenset({"schema_version", "org", "name", "updated_at", "channels"})
+
+
+def canary_cases_problem(cases: Any) -> str | None:
+    """return why canary_cases is malformed, or None when it is valid."""
+    if not isinstance(cases, list) or len(cases) < 2:
+        return "canary_cases must be an array of at least 2 independent labeled reference rows"
+    for i, case in enumerate(cases):
+        if not isinstance(case, dict):
+            return f"canary_cases[{i}] must be an object"
+        extra = sorted(set(case) - CANARY_CASE_KEYS)
+        if extra:
+            return f"canary_cases[{i}] has unknown keys: {', '.join(extra)}"
+        if not isinstance(case.get("input"), dict) or not case["input"]:
+            return f"canary_cases[{i}].input must be a non-empty object shaped like example_input"
+        if case.get("expected_decision") not in CANARY_DECISIONS:
+            return f"canary_cases[{i}].expected_decision must be one of {sorted(CANARY_DECISIONS)}"
+        if "note" in case and not isinstance(case["note"], str):
+            return f"canary_cases[{i}].note must be a string"
+    return None
+
+
+def _validate_channel_pointer(
+    path: Path,
+    channels_dir: Path,
+    root: Path,
+    findings: list[ValidationFinding],
+) -> None:
+    """Validate channels/<org>/<name>.json against schemas/channel.schema.json and its targets."""
+    parts = path.relative_to(channels_dir).parts
+    rel = "channels/" + "/".join(parts)
+    if len(parts) != 2 or path.suffix != ".json":
+        findings.append(ValidationFinding("INVALID_CHANNEL_PATH", rel, "channel pointer must be at channels/<org>/<name>.json"))
+        return
+    path_org, name_file = parts
+    path_name = name_file[:-5]
+    data = _load_json(path, findings, rel)
+    if not isinstance(data, dict):
+        findings.append(ValidationFinding("INVALID_CHANNEL_POINTER", rel, "channel pointer must be a JSON object"))
+        return
+
+    extra = sorted(set(data) - CHANNEL_KEYS)
+    if extra:
+        findings.append(ValidationFinding("INVALID_CHANNEL_POINTER", rel, f"unknown keys: {', '.join(extra)}"))
+    missing = sorted(CHANNEL_KEYS - set(data))
+    if missing:
+        findings.append(ValidationFinding("INVALID_CHANNEL_POINTER", rel, f"missing required keys: {', '.join(missing)}"))
+    if data.get("schema_version") != "1.0":
+        findings.append(ValidationFinding("INVALID_SCHEMA_VERSION", rel, "schema_version must be '1.0'"))
+    org = data.get("org")
+    name = data.get("name")
+    if org != path_org or not isinstance(org, str) or not ORG_RE.match(org):
+        findings.append(ValidationFinding("CHANNEL_PATH_MISMATCH", rel, f"channel org '{org}' must match path org '{path_org}'"))
+    if name != path_name or not isinstance(name, str) or not NAME_RE.match(name):
+        findings.append(ValidationFinding("CHANNEL_PATH_MISMATCH", rel, f"channel name '{name}' must match path name '{path_name}'"))
+    if parse_iso8601(data.get("updated_at")) is None:
+        findings.append(ValidationFinding("INVALID_TIMESTAMP", rel, "updated_at must be ISO-8601 with timezone"))
+
+    channels = data.get("channels")
+    if not isinstance(channels, dict):
+        findings.append(ValidationFinding("INVALID_CHANNEL_POINTER", rel, "channels must be an object with optional stable/shadow keys"))
+        return
+    unknown = sorted(set(channels) - set(CHANNEL_NAMES))
+    if unknown:
+        findings.append(ValidationFinding("INVALID_CHANNEL_POINTER", rel, f"channels has unknown keys: {', '.join(unknown)}"))
+    for channel in CHANNEL_NAMES:
+        version = channels.get(channel)
+        if version is None:
+            # null or absent: this channel is unset. Never default a missing channel to stable.
+            continue
+        if not isinstance(version, str) or not VERSION_RE.match(version):
+            findings.append(
+                ValidationFinding("INVALID_CHANNEL_POINTER", rel, f"channels.{channel} must be a version string or null")
+            )
+            continue
+        target_rel = f"bundles/{path_org}/{path_name}/{version}.json"
+        target = root / target_rel
+        if not target.is_file():
+            findings.append(
+                ValidationFinding("CHANNEL_TARGET_MISSING", rel, f"channels.{channel} points to missing {target_rel}")
+            )
+            continue
+        try:
+            manifest = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            manifest = None
+        if not isinstance(manifest, dict) or (manifest.get("org"), manifest.get("name"), manifest.get("version")) != (
+            path_org,
+            path_name,
+            version,
+        ):
+            findings.append(
+                ValidationFinding("CHANNEL_TARGET_MISSING", rel, f"channels.{channel} target {target_rel} is not a manifest for {path_org}/{path_name}@{version}")
+            )
+        elif manifest.get("yanked", False) is True:
+            findings.append(
+                ValidationFinding("CHANNEL_TARGET_YANKED", rel, f"channels.{channel} points to yanked {target_rel}")
+            )
+
+
+def channel_membership(root: Path) -> dict[tuple[str, str], dict[str, str | None]]:
+    """map (org, name) to its declared channel pointers; absent files/keys stay None (never stable)."""
+    out: dict[tuple[str, str], dict[str, str | None]] = {}
+    channels_dir = root / "channels"
+    if not channels_dir.is_dir():
+        return out
+    for path in sorted(channels_dir.glob("*/*.json")):
+        parts = path.relative_to(channels_dir).parts
+        if len(parts) != 2:
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        channels = data.get("channels") if isinstance(data, dict) else None
+        if not isinstance(channels, dict):
+            continue
+        out[(parts[0], parts[1][:-5])] = {
+            ch: channels.get(ch) if isinstance(channels.get(ch), str) else None for ch in CHANNEL_NAMES
+        }
+    return out
+
+
 def validate_registry(
     root: Path,
     *,
@@ -726,6 +864,14 @@ def validate_registry(
             bundles_checked += 1
             _validate_bundle_manifest(entry, bundles_dir, publishers, keys_index, findings, check_now)
 
+    # Gate: channel pointers (channels/<org>/<name>.json); published manifests stay immutable.
+    channels_dir = root / "channels"
+    if channels_dir.is_dir():
+        for entry in sorted(channels_dir.rglob("*")):
+            if entry.is_dir() or entry.name == ".gitkeep":
+                continue
+            _validate_channel_pointer(entry, channels_dir, root, findings)
+
     # Gate: immutability of historical version manifests (yank in place, never delete)
     for dpath in deleted_files or []:
         norm = dpath.replace("\\", "/").lstrip("./")
@@ -746,10 +892,10 @@ def validate_registry(
         norm_changed = [_norm_path(c) for c in changed_files]
         norm_deleted = [_norm_path(d) for d in deleted_files or []]
         for norm in norm_changed:
-            if not norm.startswith("bundles/") or norm == "bundles/.gitkeep":
+            if not ((norm.startswith("bundles/") and norm != "bundles/.gitkeep") or norm.startswith("channels/")):
                 continue
             parts = norm.split("/")
-            if len(parts) < 2:
+            if len(parts) < 2 or norm == "channels/.gitkeep":
                 continue
             org = parts[1]
             touched_orgs.add(org)

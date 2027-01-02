@@ -7,7 +7,7 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
-from hc_registry.validator import validate_registry
+from hc_registry.validator import channel_membership, validate_registry
 from typing import Any
 
 REGISTRY_REPO_URL = "https://github.com/si4ai/hc-registry"
@@ -57,6 +57,7 @@ def build_catalog(
             if isinstance(pdata, dict) and "org" in pdata:
                 publishers[pdata["org"]] = pdata
 
+    pointers = channel_membership(root)
     entries: list[dict[str, Any]] = []
     bundles_dir = root / "bundles"
     if bundles_dir.is_dir():
@@ -84,6 +85,14 @@ def build_catalog(
                     "target_perf_range": data["target_perf_range"],
                     "min_runtime_version": data["min_runtime_version"],
                     "max_runtime_version": data.get("max_runtime_version"),
+                    "feature_schema": data.get("feature_schema"),
+                    # channels whose pointer names this version. empty means unpromoted:
+                    # a version is never stable unless channels.stable names it.
+                    "channels": [
+                        ch
+                        for ch in ("stable", "shadow")
+                        if pointers.get((org, name), {}).get(ch) == version and not data.get("yanked", False)
+                    ],
                     "opset": data.get("opset"),
                     "download_url": data["download_url"],
                     "sha256": data["sha256"],
@@ -108,6 +117,10 @@ def build_catalog(
         "registry_security_report_url": REGISTRY_SECURITY_REPORT_URL,
         "trust_keys_url": f"{PAGES_BASE_URL}/trust-keys.json",
         "bundle_count": len(entries),
+        "channels": {
+            f"{org}/{name}": {"stable": ptr.get("stable"), "shadow": ptr.get("shadow")}
+            for (org, name), ptr in sorted(pointers.items())
+        },
         "bundles": entries,
     }
 
@@ -118,7 +131,7 @@ def build_catalog(
     tk_src = root / "trust-keys.json"
     if tk_src.is_file():
         shutil.copy2(tk_src, out / "trust-keys.json")
-    for subdir in ("publishers", "bundles", "schemas"):
+    for subdir in ("publishers", "bundles", "schemas", "channels"):
         src_d = root / subdir
         dst_d = out / subdir
         if dst_d.exists():
@@ -141,6 +154,7 @@ def _render_llms_txt(bundle_count: int) -> str:
         f"- Catalog JSON ({bundle_count} bundles): {PAGES_BASE_URL}/index.json\n"
         f"- Ed25519 Trust Keyring: {PAGES_BASE_URL}/trust-keys.json\n"
         f"- Sparse Bundle Manifests: {PAGES_BASE_URL}/bundles/<org>/<name>/<version>.json\n"
+        f"- channel pointers: {PAGES_BASE_URL}/channels/<org>/<name>.json\n"
         f"- Publisher Ownership: {PAGES_BASE_URL}/publishers/<org>.json\n"
         f"- Agent Reference & Schemas: {REGISTRY_REPO_URL}/blob/main/README.md\n"
         f"- Security & Takedown Policy: {REGISTRY_REPO_URL}/blob/main/SECURITY.md\n"

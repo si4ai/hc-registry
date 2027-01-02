@@ -440,6 +440,9 @@ def smoke_test_bundle(
             else:
                 actual_output = _run_safe_format_smoke(bundle_root, manifest, family)
             verify_expected_output(actual_output, manifest["expected_output"])
+            if manifest.get("canary_cases") is not None and _is_hc_bundle(bundle_root):
+                # independent canary rows, scored against the bundle already verified above.
+                run_canary_cases(bundle_root, manifest, trust_keys, tmp_dir)
 
             return SmokeTestReport(
                 ok=True,
@@ -499,8 +502,20 @@ def _hc_runtime_command() -> list[str] | None:
     return [sys.executable, "-m", "hc_runtime.cli"]
 
 
-def _run_hc_runtime(bundle_dir: Path, manifest: dict[str, Any], trust_keys: dict[str, Any], tmp_dir: Path) -> dict[str, Any]:
-    """Verify and smoke-score an hc 0.3.1 bundle (onnx_classifier or linear_classifier) with hc-runtime."""
+def _run_hc_runtime(
+    bundle_dir: Path,
+    manifest: dict[str, Any],
+    trust_keys: dict[str, Any],
+    tmp_dir: Path,
+    *,
+    example_input: dict[str, Any] | None = None,
+    verify: bool = True,
+) -> dict[str, Any]:
+    """Verify and smoke-score an hc 0.3.1 bundle (onnx_classifier or linear_classifier) with hc-runtime.
+
+    example_input overrides manifest example_input (used for canary rows); verify=False skips the
+    hc-runtime verify step when the same extracted bundle was already verified in this run.
+    """
     import subprocess
 
     cmd = _hc_runtime_command()
@@ -537,20 +552,22 @@ def _run_hc_runtime(bundle_dir: Path, manifest: dict[str, Any], trust_keys: dict
     signed = bool(inner.get("signatures"))
     base = [*cmd]
     key_args = ["--keyring", str(keyring_path)] if signed else ["--allow-unsigned"]
-    verify = subprocess.run(
-        [*base, "verify", str(bundle_dir), *key_args],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    if verify.returncode != 0:
-        raise SmokeTestError("HC_RUNTIME_VERIFY_FAILED", (verify.stdout + verify.stderr).strip()[:500])
+    if verify:
+        verified = subprocess.run(
+            [*base, "verify", str(bundle_dir), *key_args],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if verified.returncode != 0:
+            raise SmokeTestError("HC_RUNTIME_VERIFY_FAILED", (verified.stdout + verified.stderr).strip()[:500])
 
-    example = manifest["example_input"]
+    example = manifest["example_input"] if example_input is None else example_input
     features = example.get("features") if isinstance(example, dict) else None
     if not isinstance(features, list):
-        raise SmokeTestError("EXAMPLE_INPUT_MISMATCH", "hc bundle example_input must be {\"features\": [numbers]}")
+        label = "example_input" if example_input is None else "canary input"
+        raise SmokeTestError("EXAMPLE_INPUT_MISMATCH", f'hc bundle {label} must be {{"features": [numbers]}}')
     score_cmd = [*base, "score", str(bundle_dir), *key_args, "--features", json.dumps(features), "--format", "json"]
     if artifact_type == "onnx_classifier" and (bundle_dir / "model.onnx").is_file():
         score_cmd += ["--runtime", "onnxruntime-cpu"]
@@ -569,6 +586,50 @@ def _run_hc_runtime(bundle_dir: Path, manifest: dict[str, Any], trust_keys: dict
             f"onnx_classifier scored by {decision.get('runtime_used')!r}, expected onnxruntime-cpu",
         )
     return decision
+
+
+CANARY_DECISIONS = frozenset({"accept", "reject", "gray"})
+
+
+def run_canary_cases(
+    bundle_root: Path,
+    manifest: dict[str, Any],
+    trust_keys: dict[str, Any],
+    tmp_dir: Path,
+) -> list[str]:
+    """score independent canary rows on a verified hc.bundle.v1 bundle; fail closed on regression.
+
+    Fails when every row yields the same decision while the rows expect both accept and reject
+    (degenerate all-accept / all-reject / inverted exports), or when any row's decision differs
+    from its expected_decision. gray is only required for rows that expect gray.
+    """
+    from hc_registry.validator import canary_cases_problem
+
+    cases = manifest.get("canary_cases")
+    problem = canary_cases_problem(cases)
+    if problem is not None:
+        raise SmokeTestError("INVALID_CANARY_CASES", problem)
+    actual: list[str] = []
+    for i, case in enumerate(cases):
+        out = _run_hc_runtime(bundle_root, manifest, trust_keys, tmp_dir, example_input=case["input"], verify=False)
+        decision = out.get("decision")
+        if decision not in CANARY_DECISIONS:
+            raise SmokeTestError("CANARY_DECISION_MISSING", f"canary_cases[{i}] produced no accept/reject/gray decision: {decision!r}")
+        actual.append(decision)
+    expected = [case["expected_decision"] for case in cases]
+    if "accept" in expected and "reject" in expected and len(set(actual)) == 1:
+        raise SmokeTestError(
+            "CANARY_DEGENERATE",
+            f"every canary row produced decision {actual[0]!r} although canary_cases expect both accept and reject",
+        )
+    mismatches = [
+        f"canary_cases[{i}] expected {exp!r} but got {got!r}"
+        for i, (exp, got) in enumerate(zip(expected, actual))
+        if got != exp
+    ]
+    if mismatches:
+        raise SmokeTestError("CANARY_DECISION_MISMATCH", "; ".join(mismatches))
+    return actual
 
 
 def _load_json_file(path: Path) -> Any:
