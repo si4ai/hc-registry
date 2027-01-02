@@ -78,7 +78,7 @@ jobs:
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         with:
           repository: si4ai/.github
-          ref: 273486fb337df9ab6973f674f700e2bf89e7ef99
+          ref: 556b96ddce5af859aaa845233f15ca4c65db5f35
           path: .si4ai-github
           persist-credentials: false
       - name: Strict hidden-code check on PR diff
