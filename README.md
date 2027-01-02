@@ -96,9 +96,10 @@ try:
     keyring.write_text(json.dumps({"keys": [{
         "key_id": k["key_id"], "alg": k["algorithm"], "pubkey_b64": k["public_key_b64"],
         "status": "active", "not_after": k["not_after"]}]}))
-    if not (bundle / "manifest.json").is_file():
-        raise SystemExit("bundle manifest missing")
-    inner = json.loads((bundle / "manifest.json").read_text())
+    inner_path = bundle / "manifest.json"
+    inner = {}
+    if inner_path.exists():
+        inner = json.loads(inner_path.read_text())
     if inner.get("schema_version") == "hc.bundle.v1":
         trust = ["--keyring", str(keyring)]
         if not inner.get("signatures"):
@@ -112,14 +113,14 @@ try:
         if scored.returncode not in (0, 1, 2):
             raise SystemExit("bundle scoring failed")
     else:
-        print(f"archive verified; extracted {m['bundle_format']} for the matching format reader")
+        print(f"archive verified; extracted {m['bundle_format']} to {bundle} for the matching format reader")
     print(f"bundle: {bundle}; keyring: {keyring}")
 except BaseException:
     shutil.rmtree(work, ignore_errors=True)
     raise
 ```
 
-Check the registry manifest's `min_runtime_version` and optional `max_runtime_version` against `hc_runtime.__version__`. `hc-runtime` scores `hc.bundle.v1` bundles of type `linear_classifier` and `onnx_classifier`. Other registry formats are verified as signed archives and extracted; see [safe bundle formats](#safe-bundle-formats). If the inner bundle has no signature of its own, the script passes `--allow-unsigned` only after verifying the publisher's signature over the whole archive.
+Check the registry manifest's `min_runtime_version` and optional `max_runtime_version` against `hc_runtime.__version__`. `hc-runtime` scores `hc.bundle.v1` bundles of type `linear_classifier` and `onnx_classifier`. Other registry formats, including signed archives with no inner `manifest.json`, are verified as signed archives and extracted, and the script prints the extracted path; see [safe bundle formats](#safe-bundle-formats). If the inner bundle has no signature of its own, the script passes `--allow-unsigned` only after verifying the publisher's signature over the whole archive.
 
 The registry `trust-keys.json` uses `algorithm` and `public_key_b64`; `hc-runtime --keyring` requires `alg` and `pubkey_b64`. The script writes the converted keyring to `hc-artifact/keyring.json`.
 
@@ -129,7 +130,7 @@ The registry `trust-keys.json` uses `algorithm` and `public_key_b64`; `hc-runtim
 
 | Path / Endpoint | Purpose |
 |---|---|
-| `https://si4ai.github.io/hc-registry/index.json` | Full searchable catalog JSON (`bundles[]`) |
+| `https://si4ai.github.io/hc-registry/index.json` | Full searchable catalog JSON (`bundles[]`); each entry's `pull_command` fetches that version's manifest |
 | `https://si4ai.github.io/hc-registry/trust-keys.json` | Ed25519 trust keyring (`ttl_seconds`, `not_after`, `revoked`) |
 | `https://si4ai.github.io/hc-registry/bundles/<org>/<name>/<version>.json` | Sparse per-version bundle manifest |
 | `https://si4ai.github.io/hc-registry/publishers/<org>.json` | Namespace ownership (`authorized_github_actors`, `key_ids`, `trusted`) |
@@ -148,13 +149,13 @@ hc-runtime gate --bundle hc-artifact/extracted --keyring hc-artifact/keyring.jso
 hc-runtime serve hc-artifact/extracted --keyring hc-artifact/keyring.json --host 127.0.0.1 --port 8765
 ```
 
-Replace the sample features with the vector length and values expected by the bundle (see the registry manifest's `example_input`). `--input` takes JSONL (one object per line) or `-` for stdin. `score` and `gate` support `--format json` (default), `md`, or `jsonl`, plus `--profile` (default `balanced`) and `--label`. Select `--runtime blas_linear`, `onnxruntime-cpu`, or `onnxruntime-gpu`; by default ONNX bundles require ONNX Runtime.
+Replace the sample features with the vector length and values expected by the bundle (see the registry manifest's `example_input`). `--input` takes JSONL (one object per line) or `-` for stdin. `score` and `gate` support `--format json` (default), `md`, or `jsonl`, plus `--profile` (default `balanced`) and `--label`. Select `--runtime blas_linear`, `onnxruntime-cpu`, or `onnxruntime-gpu`; by default ONNX bundles require ONNX Runtime. `--runtime onnxruntime-gpu` also requires `--require-provider gpu`.
 
 Exit codes:
 
 | Command | 0 | 1 | 2 | 3 | 4 |
 |---|---|---|---|---|---|
-| `verify`, `parity` | verified / within tolerance | verification / parity failed | missing bundle or unreadable keyring | | |
+| `verify`, `parity` | verified / within tolerance | verification / parity failed, including missing bundle path | unreadable keyring or usage error | | |
 | `score`, `gate` | accept | reject | gray | verification or trust error | runtime, input, or usage error |
 
 Python runtime:

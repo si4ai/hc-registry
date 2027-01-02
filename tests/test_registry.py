@@ -366,11 +366,14 @@ def test_catalog_build_outputs_index_html_and_llms_txt(tmp_path: Path) -> None:
     assert idx["bundle_count"] == 1
     b = idx["bundles"][0]
     assert b["issues_url"] == "https://github.com/example-org/text-guard/issues"
-    assert b["pull_command"] == "hc pull acme/text-guard@1.0.0"
+    expected_pull = "curl -fsSL https://si4ai.github.io/hc-registry/bundles/acme/text-guard/1.0.0.json"
+    assert b["pull_command"] == expected_pull
+    assert (out_dir / "bundles" / "acme" / "text-guard" / "1.0.0.json").is_file()
 
     html = (out_dir / "index.html").read_text(encoding="utf-8")
     assert "Report an issue with this artifact" in html
-    assert "hc pull acme/text-guard@1.0.0" in html
+    assert expected_pull in html
+    assert "hc pull" not in html
     assert "https://github.com/example-org/text-guard/issues" in html
     assert "Registry escalation" in html
 

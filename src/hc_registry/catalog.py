@@ -95,7 +95,7 @@ def build_catalog(
                     "yanked_reason": data.get("yanked_reason"),
                     "published_at": data["published_at"],
                     "manifest_path": rel,
-                    "pull_command": f"hc pull {org}/{name}@{version}",
+                    "pull_command": f"curl -fsSL {PAGES_BASE_URL}/bundles/{org}/{name}/{version}.json",
                 }
             )
 
